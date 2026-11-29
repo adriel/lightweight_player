@@ -22,20 +22,19 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
     private var subtitleLoad: Task<Void, Never>?
     private var _subtitleTracks: [SubtitleTrackInfo] = []
     private var _naturalSize = CGSize.zero
-    private static var registeredReaders = false
+    /// Opt in (once) to installed + enabled Media Extensions: format readers (MKV, AVI, …) and
+    /// video decoders (AV1 / VP8 / … without hardware), e.g. from QuickLook Video.
+    private static let registerMediaExtensions: Void = {
+        MTRegisterProfessionalVideoWorkflowFormatReaders()
+        VTRegisterProfessionalVideoWorkflowVideoDecoders()
+    }()
 
     /// Extra HTTP headers for remote streams (YouTube/Twitch need yt-dlp's User-Agent etc.).
     var httpHeaders: [String: String] = [:]
 
     init(useMediaExtensions: Bool) {
         kind = useMediaExtensions ? .avplayerExt : .avplayer
-        if useMediaExtensions && !Self.registeredReaders {
-            // Opt in to installed + enabled Media Extensions: format readers (MKV, AVI, …) and
-            // video decoders (AV1 / VP8 / … without hardware), e.g. from QuickLook Video.
-            MTRegisterProfessionalVideoWorkflowFormatReaders()
-            VTRegisterProfessionalVideoWorkflowVideoDecoders()
-            Self.registeredReaders = true
-        }
+        if useMediaExtensions { _ = Self.registerMediaExtensions }
         playerLayer = AVPlayerLayer(player: player)
         playerLayer.videoGravity = .resizeAspect
         playerLayer.backgroundColor = NSColor.black.cgColor
@@ -99,6 +98,9 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
                 self.subtitleAssetTracks[t.trackID] = t
             }
             self._subtitleTracks = subs
+            for t in (try? await asset.load(.tracks)) ?? [] {
+                if let fd = (try? await t.load(.formatDescriptions))?.first { self.trackCodecs[t.mediaType.rawValue] = CMFormatDescriptionGetMediaSubType(fd).fourCCString }
+            }
             self.isHDRVideo = !((try? await asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)) ?? []).isEmpty
             if self.isHDRVideo { _ = await self.sdrVideoComposition() }     // ready for an instant switch to SDR
             if let v = try? await asset.loadTracks(withMediaType: .video).first, let fd = (try? await v.load(.formatDescriptions))?.first {
@@ -265,11 +267,11 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
             }
             return
         }
-        let out = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        let out = AVPlayerItemVideoOutput(pixelBufferAttributes: CVPixelBufferAttributes())
         item.add(out)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             let t = out.itemTime(forHostTime: CACurrentMediaTime())
-            let pb = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil)
+            let pb = out.pixelBufferAndDisplayTime(forItemTime: t).pixelBuffer?.withUnsafeBuffer { $0 }   // read-only use
             item.remove(out)
             completion(pb)
         }
@@ -295,12 +297,22 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
         if let ahead = item.loadedTimeRanges.map(\.timeRangeValue).first(where: { $0.containsTime(item.currentTime()) }) {
             rows.append(("Buffered ahead", String(format: "%.1f s", (ahead.end - item.currentTime()).seconds)))
         }
-        if let e = item.accessLog()?.events.last {
-            rows.append(("Dropped frames", "\(e.numberOfDroppedVideoFrames)"))
+        if let e = lastAccessLogEvent {
+            rows.append(("Dropped frames", "\(e.droppedFrames)"))
             if e.observedBitrate > 0 { rows.append(("Observed bit rate", InfoFormat.bitrate(e.observedBitrate))) }
         }
+        refreshAccessLog(item)
         rows.append(("Player status", player.timeControlStatus == .waitingToPlayAtSpecifiedRate ? "buffering" : player.timeControlStatus == .playing ? "playing" : "paused"))
         return rows
+    }
+
+    /// The access log is fetched asynchronously on macOS 27; the inspector polls, so each poll shows the previous fetch.
+    private var lastAccessLogEvent: (droppedFrames: Int, observedBitrate: Double)?
+    private func refreshAccessLog(_ item: AVPlayerItem) {
+        item.fetchAccessLog { [weak self] log in
+            let e = log?.events.last.map { (droppedFrames: $0.numberOfDroppedVideoFrames, observedBitrate: $0.observedBitrate) }
+            DispatchQueue.main.async { self?.lastAccessLogEvent = e }
+        }
     }
 
     func selectSubtitle(_ id: Int?) {
@@ -311,19 +323,20 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
         // Text tracks are tiny: read the whole track once on a background thread.
         subtitleLoad = Task.detached(priority: .utility) {
             guard let reader = try? AVAssetReader(asset: asset) else { return }
-            let out = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-            out.alwaysCopiesSampleData = false
-            reader.add(out)
-            guard reader.startReading() else { return }
+            let provider = reader.outputProvider(for: AVAssetReaderTrackOutput(track: track, outputSettings: nil))
+            guard (try? reader.start()) != nil else { return }
             var cues: [SubtitleCue] = []
-            while !Task.isCancelled, let sb = out.copyNextSampleBuffer() {
-                guard let block = sb.dataBuffer, let fd = sb.formatDescription else { continue }
-                let data = (try? block.dataBytes()) ?? Data()
-                let start = sb.presentationTimeStamp.seconds
-                let dur = sb.duration.isValid ? sb.duration.seconds : 4
-                let codec = CMFormatDescriptionGetMediaSubType(fd) == FourCharCode(0x77767474) /* wvtt */ ? "webvtt-mp4" : "mov_text"
-                let text = SubtitleText.fromPacket(codec: codec, data: data)
-                if !text.isEmpty, start.isFinite { cues.append(SubtitleCue(start: start, end: start + dur, text: text)) }
+            while !Task.isCancelled, let ready = try? await provider.next() {
+                let cue: SubtitleCue? = ready.withUnsafeSampleBuffer { sb in
+                    guard let block = sb.dataBuffer, let fd = sb.formatDescription else { return nil }
+                    let data = (try? block.dataBytes()) ?? Data()
+                    let start = sb.presentationTimeStamp.seconds
+                    let dur = sb.duration.isValid ? sb.duration.seconds : 4
+                    let codec = CMFormatDescriptionGetMediaSubType(fd) == FourCharCode(0x77767474) /* wvtt */ ? "webvtt-mp4" : "mov_text"
+                    let text = SubtitleText.fromPacket(codec: codec, data: data)
+                    return !text.isEmpty && start.isFinite ? SubtitleCue(start: start, end: start + dur, text: text) : nil
+                }
+                if let cue { cues.append(cue) }
             }
             if !Task.isCancelled { store.replaceAll(cues) }
         }
@@ -433,6 +446,8 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
     /// covers a seek instead, fading in or out for the same cross-fade.
     private var sdrComposition = false
     private var preparedSDR: AVVideoComposition?
+    /// Media type → codec FourCC (benchmark diagnostics).
+    private var trackCodecs: [String: String] = [:]
     private var cover: NSView?
     private var handover: Handover?
     private var switchGeneration = 0
@@ -441,10 +456,11 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
 
     @MainActor private func sdrVideoComposition() async -> AVVideoComposition? {
         if let preparedSDR { return preparedSDR }
-        guard let asset, let c = try? await AVMutableVideoComposition.videoComposition(withPropertiesOf: asset) else { return nil }
-        c.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
-        c.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
-        c.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        guard let asset, var cfg = try? await AVVideoComposition.Configuration(for: asset) else { return nil }
+        cfg.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+        cfg.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+        cfg.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        let c = AVVideoComposition(configuration: cfg)
         preparedSDR = c
         return c
     }
@@ -507,10 +523,9 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
             }
             item.videoComposition = target
             guard covered else { return }
-            self.player.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                DispatchQueue.main.async { self?.removeCover(after: 0.12, fade: on ? Self.fadeDuration : 0.15) }
-            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.removeCover() }   // never stuck
+            _ = await self.player.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+            self.removeCover(after: 0.12, fade: on ? Self.fadeDuration : 0.15)
         }
     }
 
@@ -671,16 +686,9 @@ final class AVPlayerEngine: NSObject, PlayerEngine {
     func diagnostics() -> [String: String] {
         var d: [String: String] = [:]
         if let ext = (asset as? AVURLAsset)?.mediaExtensionProperties { d["mediaExtension"] = ext.extensionIdentifier }
-        if let tracks = player.currentItem?.tracks {
-            for t in tracks {
-                guard let at = t.assetTrack, let fd = at.formatDescriptions.first else { continue }
-                let fourcc = CMFormatDescriptionGetMediaSubType(fd as! CMFormatDescription).fourCCString
-                d[at.mediaType.rawValue] = fourcc
-            }
-        }
-        if let log = player.currentItem?.accessLog()?.events.last {
-            d["droppedFrames"] = String(log.numberOfDroppedVideoFrames)
-        }
+        d.merge(trackCodecs) { a, _ in a }
+        if let e = lastAccessLogEvent { d["droppedFrames"] = String(e.droppedFrames) }
+        if let item = player.currentItem { refreshAccessLog(item) }
         return d
     }
 }
@@ -716,14 +724,95 @@ final class LayerHostView: NSView {
             // anyway. Masking would force the window server to composite the video every frame (judder risk).
             CATransaction.begin()
             CATransaction.setAnimationDuration(0.3)
-            hosted.frame = layoutFrame()
+            clampPan()
+            applyFrame()
             CATransaction.commit()
         }
     }
 
+    // MARK: Zoom (trackpad pinch)
+    // The hosted layer is enlarged and offset (no transform, no copy): the compositor scales the decoded surface,
+    // so zooming costs nothing beyond normal playback and has no practical limit.
+
+    /// Picture magnification (1 = fitted to the view).
+    private(set) var zoom: CGFloat = 1
+    /// Offset of the zoomed picture's centre from the view's centre, in points.
+    private(set) var pan: CGPoint = .zero
+    /// A 4K frame shows ~10×5 source pixels in a full-screen window at this zoom: as far as anyone needs.
+    static let maxZoom: CGFloat = 400
+    /// Clip the picture to this view (needed when the view doesn't fill the window: docked sidebar, notch strip).
+    /// Off otherwise, since the window clips anyway and masking makes the window server composite every frame.
+    var clipsOverflow = false { didSet { if clipsOverflow != oldValue { updateMask() } } }
+    var onZoomChange: ((CGFloat) -> Void)?
+
+    /// Zooms to `z`, keeping the picture point under `anchor` (view coordinates; nil = centre) in place.
+    func setZoom(_ z: CGFloat, around anchor: CGPoint? = nil, animated: Bool = false) {
+        let nz = min(max(z, 1), Self.maxZoom)
+        let c = CGPoint(x: bounds.midX, y: bounds.midY)
+        let a = anchor ?? c
+        let k = nz / zoom
+        pan = CGPoint(x: (a.x - c.x) - k * (a.x - c.x - pan.x), y: (a.y - c.y) - k * (a.y - c.y - pan.y))
+        zoom = nz
+        if nz == 1 { pan = .zero }
+        clampPan()
+        commit(animated: animated)
+        onZoomChange?(zoom)
+    }
+
+    func panBy(dx: CGFloat, dy: CGFloat) {
+        guard zoom > 1 else { return }
+        pan.x += dx; pan.y += dy
+        clampPan()
+        commit(animated: false)
+    }
+
+    /// The picture as shown at zoom 1 (aspect-fitted, crop applied), centred in the view.
+    private func fittedPictureSize() -> CGSize {
+        let c = crop ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let vw = videoSize.width * c.width, vh = videoSize.height * c.height
+        guard vw > 0, vh > 0, bounds.width > 0, bounds.height > 0 else { return bounds.size }
+        let s = min(bounds.width / vw, bounds.height / vh)
+        return CGSize(width: vw * s, height: vh * s)
+    }
+
+    /// The zoomed picture always covers the view along an axis where it's bigger, and stays centred where it isn't.
+    private func clampPan() {
+        let p = fittedPictureSize()
+        let mx = max(0, (p.width * zoom - bounds.width) / 2), my = max(0, (p.height * zoom - bounds.height) / 2)
+        pan = CGPoint(x: min(max(pan.x, -mx), mx), y: min(max(pan.y, -my), my))
+    }
+
+    private func commit(animated: Bool) {
+        CATransaction.begin()
+        if animated {
+            CATransaction.setAnimationDuration(0.25)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        applyFrame()
+        CATransaction.commit()
+    }
+
+    private func applyFrame() {
+        let f = layoutFrame()
+        hosted.frame = f
+        // Overlays placed like the video (paused SDR still, HDR switch cross-fades) follow it.
+        for v in subviews where v is PassThroughView { v.layer?.sublayers?.forEach { $0.frame = f } }
+        updateMask()
+    }
+
+    private func updateMask() {
+        let clip = clipsOverflow && (zoom > 1 || crop != nil)
+        if layer?.masksToBounds != clip { layer?.masksToBounds = clip }
+    }
+
     private func layoutFrame() -> CGRect {
-        guard crop != nil, videoSize.width > 0 else { return bounds }
-        return VideoGeometry.frameRect(bounds: bounds, videoSize: videoSize, crop: crop)
+        let base = crop != nil && videoSize.width > 0 ? VideoGeometry.frameRect(bounds: bounds, videoSize: videoSize, crop: crop) : bounds
+        guard zoom > 1 else { return base }
+        let cx = bounds.midX, cy = bounds.midY
+        return CGRect(x: cx + zoom * (base.minX - cx) + pan.x, y: cy + zoom * (base.minY - cy) + pan.y,
+                      width: base.width * zoom, height: base.height * zoom)
     }
 
     /// Brightness/contrast/gamma as Core Image layer filters. Filters are removed entirely at default
@@ -756,7 +845,8 @@ final class LayerHostView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hosted.frame = layoutFrame()
+        clampPan()
+        applyFrame()
         CATransaction.commit()
     }
 }

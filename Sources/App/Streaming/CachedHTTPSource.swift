@@ -51,7 +51,7 @@ final class CachedHTTPSource: @unchecked Sendable {
     var timeout: TimeInterval = 30
 
     /// Open sources, for reporting disk use (their files are unlinked, so a directory listing can't see them).
-    private static let live = NSHashTable<CachedHTTPSource>.weakObjects()
+    nonisolated(unsafe) private static let live = NSHashTable<CachedHTTPSource>.weakObjects()   // guarded by liveLock
     private static let liveLock = NSLock()
     /// Disk currently held by open stream caches in this process.
     static var liveDiskBytes: Int64 {

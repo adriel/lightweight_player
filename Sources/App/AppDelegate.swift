@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private var players: [PlayerWindowController] = []
     private var settingsWindow: SettingsWindowController?
     private lazy var inspector: InspectorController = {
@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Stream caches left behind by a crash, a force quit or an older build.
         let streams = Settings.shared.cacheDirectory
         DispatchQueue.global(qos: .utility).async { CachedHTTPSource.removeLeftovers(in: streams) }
+        ThumbnailCache.trimToSettings()          // expired / over-size seek-bar thumbnails
         // Launch with a path argument (e.g. `open -a LightPlayer file.mkv` goes through application(_:open:)).
         let args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
         if let a = args.first { openURLs([a.contains("://") ? URL(string: a)! : URL(fileURLWithPath: a)]) }
@@ -208,6 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.addItem(item("Normal Size", #selector(PlayerWindowController.normalSize(_:)), "1"))
         view.addItem(item("Double Size", #selector(PlayerWindowController.doubleSize(_:)), "2"))
         view.addItem(item("Fit to Screen", #selector(PlayerWindowController.fitToScreen(_:)), "3"))
+        view.addItem(.separator())
+        view.addItem(item("Zoom In", #selector(PlayerWindowController.zoomInVideo(_:)), "="))
+        view.addItem(item("Zoom Out", #selector(PlayerWindowController.zoomOutVideo(_:)), "-"))
+        view.addItem(item("Zoom to Fit", #selector(PlayerWindowController.resetVideoZoom(_:)), "0", [.command, .option]))
         main.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
 
         let playback = NSMenu(title: "Playback")
