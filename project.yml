@@ -23,6 +23,7 @@ targets:
       - path: Sources/AppMain
     dependencies:
       - sdk: MediaToolbox.framework
+      - sdk: Metal.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lwplayer.LightPlayer
@@ -32,9 +33,13 @@ targets:
         INFOPLIST_FILE: Sources/App/Info.plist
         CODE_SIGN_ENTITLEMENTS: Sources/App/LightPlayer.entitlements
         ENABLE_HARDENED_RUNTIME: NO
-        HEADER_SEARCH_PATHS: /opt/homebrew/include
+        # Blackmagic RAW: the SDK's header + loader shim are vendored; the framework itself is loaded at run time.
+        HEADER_SEARCH_PATHS: [/opt/homebrew/include, $(SRCROOT)/Sources/CLibs/BlackmagicRaw]
         LIBRARY_SEARCH_PATHS: /opt/homebrew/lib
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/CLibs
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/App/BRAW/LightPlayer-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: YES
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
         OTHER_LDFLAGS: -lavformat -lavcodec -lavutil
   LightBench:
     type: application
@@ -48,6 +53,7 @@ targets:
       # conflict with an installed reader (QuickLook Video). Build it separately if you have the entitlement.
       - sdk: MediaToolbox.framework
       - sdk: VideoToolbox.framework
+      - sdk: Metal.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lwplayer.LightPlayer.bench
@@ -58,9 +64,13 @@ targets:
         INFOPLIST_FILE: Sources/Bench/Info.plist
         CODE_SIGN_ENTITLEMENTS: Sources/App/LightPlayer.entitlements
         ENABLE_HARDENED_RUNTIME: NO
-        HEADER_SEARCH_PATHS: /opt/homebrew/include
+        # Blackmagic RAW: the SDK's header + loader shim are vendored; the framework itself is loaded at run time.
+        HEADER_SEARCH_PATHS: [/opt/homebrew/include, $(SRCROOT)/Sources/CLibs/BlackmagicRaw]
         LIBRARY_SEARCH_PATHS: /opt/homebrew/lib
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/CLibs
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/App/BRAW/LightPlayer-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: YES
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
         OTHER_LDFLAGS: -lavformat -lavcodec -lavutil -lmpv
   MKVReader:
     type: extensionkit-extension

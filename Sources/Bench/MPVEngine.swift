@@ -203,6 +203,7 @@ func makeEngine(_ kind: EngineKind) -> PlayerEngine {
     case .avplayerExt: AVPlayerEngine(useMediaExtensions: true)
     case .sampleBuffer: SampleBufferEngine()
     case .mpv: MPVEngine()
+    case .braw: BRAWEngine()
     }
 }
 

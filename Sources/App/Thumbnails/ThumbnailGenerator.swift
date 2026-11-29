@@ -71,6 +71,15 @@ final class ThumbnailGenerator {
         if start { queue.async { self.drain() } }
     }
 
+    /// BRAW only: the look thumbnails are rendered in ("lut" / "hdr" / "log"; HDR is tone-mapped to SDR).
+    /// Main thread; takes effect on the next request.
+    var brawLook: String {
+        get { lock.lock(); defer { lock.unlock() }; return _brawLook }
+        set { lock.lock(); _brawLook = newValue; lastKey = nil; lock.unlock() }
+    }
+    private var _brawLook = "lut"
+    private var folderLook = "lut"
+
     /// The next delivery is sent even if it's the same keyframe as the last one (the preview was hidden).
     func forgetLastDelivered() { lock.lock(); lastKey = nil; lock.unlock() }
 
@@ -119,6 +128,8 @@ final class ThumbnailGenerator {
     private func release() {
         lock.lock(); liveDemuxer = nil; lock.unlock()
         demuxer = nil
+        braw?.close()
+        braw = nil
         if let session { VTDecompressionSessionInvalidate(session) }
         session = nil
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
@@ -128,7 +139,9 @@ final class ThumbnailGenerator {
     }
 
     private func thumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
+        if isBRAW && brawLook != folderLook { lock.lock(); folder = nil; lock.unlock() }
         if folderPixels != maxPixels || folder == nil { setFolder(maxPixels) }
+        if isBRAW { return brawThumbnail(at: time, maxPixels: maxPixels) }
         guard let d = openDemuxer() else { return nil }
         let st = d.stream(d.videoIndex)
         let tb = av_q2d(st.pointee.time_base)
@@ -154,6 +167,61 @@ final class ThumbnailGenerator {
         remember(key!, image)
         save(image, key!)
         return (image, key!)
+    }
+
+    // MARK: Blackmagic RAW (no FFmpeg decoder): every frame is a keyframe, decoded small by the BRAW SDK.
+
+    private var isBRAW: Bool { url.isFileURL && url.pathExtension.lowercased() == "braw" }
+    private var braw: LPBrawClip?
+
+    private func brawThumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
+        if braw == nil {
+            guard !openFailed else { return nil }
+            braw = try? LPBrawClip(path: url.path)
+            if braw == nil { openFailed = true; return nil }
+        }
+        guard let c = braw, c.frameRate > 0 else { return nil }
+        c.look = folderLook == "hdr" ? .HDR : folderLook == "log" ? .log : .LUT
+        // Snap to a 10th of a second's worth of frames so nearby hover positions share a thumbnail.
+        let step = max(1, Int64((c.frameRate / 10).rounded()))
+        let index = min(c.frameCount - 1, Int64(max(0, time) * c.frameRate) / step * step)
+        let key = Int((Double(index) / c.frameRate * 1000).rounded())
+        if let hit = cached(key) { return (hit, key) }
+        // Smallest native decode that still covers the thumbnail.
+        var scale = LPBrawScale.eighth
+        for s in [LPBrawScale.eighth, .quarter, .half, .full] {
+            scale = s
+            let out = c.size(for: s)
+            if Int(max(out.width, out.height)) >= maxPixels { break }
+        }
+        guard let frame = c.copyFrame(index, scale: scale), let image = renderScaled(frame, maxPixels: maxPixels) else { return nil }
+        remember(key, image)
+        save(image, key)
+        return (image, key)
+    }
+
+    /// Scale (already SDR BGRA) to the thumbnail size in one VideoToolbox transfer.
+    private func renderScaled(_ src: CVPixelBuffer, maxPixels: Int) -> CGImage? {
+        if transfer == nil {
+            var t: VTPixelTransferSession?
+            guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t) == noErr, let t else { return nil }
+            // HDR look (PQ 4:2:0) is tone-mapped to SDR here; SDR looks pass through unchanged.
+            VTSessionSetProperty(t, key: kVTPixelTransferPropertyKey_DestinationColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+            VTSessionSetProperty(t, key: kVTPixelTransferPropertyKey_DestinationTransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+            VTSessionSetProperty(t, key: kVTPixelTransferPropertyKey_DestinationYCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+            transfer = t
+        }
+        guard let transfer else { return nil }
+        let w = Double(CVPixelBufferGetWidth(src)), h = Double(CVPixelBufferGetHeight(src))
+        let scale = min(1, Double(maxPixels) / max(w, h, 1))
+        let fw = max(2, Int((w * scale / 2).rounded()) * 2), fh = max(2, Int((h * scale / 2).rounded()) * 2)
+        var dst: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+        guard CVPixelBufferCreate(nil, fw, fh, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst) == kCVReturnSuccess, let dst,
+              VTPixelTransferSessionTransferImage(transfer, from: src, to: dst) == noErr else { return nil }
+        var cg: CGImage?
+        VTCreateCGImageFromCVPixelBuffer(dst, options: nil, imageOut: &cg)
+        return cg
     }
 
     private func openDemuxer() -> FFDemuxer? {
@@ -273,7 +341,8 @@ final class ThumbnailGenerator {
     // MARK: Cache
 
     private func setFolder(_ maxPixels: Int) {
-        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels)
+        folderLook = brawLook
+        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels, variant: isBRAW && folderLook != "lut" ? folderLook : "")
         lock.lock(); folder = f; lock.unlock()
         folderPixels = maxPixels
         recent = []

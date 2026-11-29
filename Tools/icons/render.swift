@@ -161,6 +161,7 @@ iconset("AppIcon", appIcon)
 let docs: [(String, String, UInt32)] = [
     ("doc-mkv", "MKV", 0x8E5CF7), ("doc-mp4", "MP4", 0x2D7FF9), ("doc-m4v", "M4V", 0x5856D6), ("doc-mov", "MOV", 0x12A79D),
     ("doc-webm", "WEBM", 0x2FB350), ("doc-avi", "AVI", 0xF08A00), ("doc-ts", "TS", 0xE5453A), ("doc-flv", "FLV", 0xE03A8A),
+    ("doc-braw", "BRAW", 0xD9A31A),
     ("doc-video", "VIDEO", 0x6E7381),
 ]
 for (name, label, tint) in docs { iconset(name, docIcon(label: label, tint: tint)) }

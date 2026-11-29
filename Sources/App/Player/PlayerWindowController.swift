@@ -200,6 +200,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             setupSubtitles()
             engine.setHDR(settings.hdrEnabled)
             settings.nowPlayingHDR = engine.isHDRVideo
+            settings.nowPlayingLooks = engine.looks
             updateChapterMarkers()
             updateTitleTags()
             if enterFullScreenWhenReady { enterFullScreenWhenReady = false; if !isFullScreen { toggleFullScreen() } }
@@ -577,6 +578,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case "f": toggleFullScreen(); return true
         case "m": controlBarToggleMute(); return true
         case "c": toggleAutoCrop(nil); return true
+        case "u" where !(engine?.looks.isEmpty ?? true): cycleLook(nil); return true
         case "l": toggleLoop(nil); return true
         case "s": cycleSubtitles(); return true
         case "a": cycleAudioTrack(nil); return true
@@ -699,6 +701,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             guard let self, let f = self.hoverFraction, self.settings.thumbnailsEnabled else { return }
             self.playerView.showThumbnail(image, at: f, points: CGFloat(self.settings.thumbnailSize))
         }
+        gen.brawLook = settings.brawLook
         thumbnails = gen
     }
 
@@ -842,7 +845,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func windowDidResize(_ notification: Notification) { fitTitle() }
 
     private func updateTitleTags() {
-        titleTags.decoding = engine?.videoDecoding; titleTags.hdr = engine?.hdrFormat; titleTags.hdrOutput = settings.hdrEnabled
+        titleTags.decoding = engine?.videoDecoding; titleTags.hdr = engine?.hdrFormat
+        // BRAW renders its HDR look itself (the look picker replaces the HDR switch).
+        titleTags.hdrOutput = settings.hdrEnabled || !(engine?.looks.isEmpty ?? true)
         titleTags.audio = engine?.audioDecoding
         if let e = engine { titleTags.engine = (e.kind.tagName, e.mediaInfo.engine.isEmpty ? e.kind.label : e.mediaInfo.engine) }
         titleTags.edrHeadroom = Double(window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1)
@@ -870,6 +875,14 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         playerView.flash(settings.autoCrop ? "Crop black bars: on" : "Crop black bars: off")
     }
 
+    /// Blackmagic RAW: next look (clip LUT → HDR → log). The setting applies to every BRAW clip.
+    @objc func cycleLook(_ sender: Any?) {
+        guard let looks = engine?.looks, !looks.isEmpty else { return }
+        let current = BRAWEngine.resolve(settings.brawLook, in: looks)
+        let i = looks.firstIndex { $0.id == current } ?? 0
+        settings.brawLook = looks[(i + 1) % looks.count].id     // applied (and flashed) by the settings observer
+    }
+
     private func autoCropChanged() {
         if settings.autoCrop && !cropRemembered && cropDecider.validSamples < 2 { sampleCrop() }
         updateCrop()
@@ -881,6 +894,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(showCurrentFileInFinder(_:)) { return currentURL?.isFileURL == true }
         if item.action == #selector(toggleAutoCrop(_:)) { item.state = settings.autoCrop ? .on : .off }
+        if item.action == #selector(cycleLook(_:)) { return !(engine?.looks.isEmpty ?? true) }
         if item.action == #selector(toggleLoop(_:)) { item.state = playerView.sidebar.model.loop ? .on : .off; return engine != nil }
         return true
     }
@@ -1003,6 +1017,19 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             s.$contrast.sink { [weak self] _ in DispatchQueue.main.async { self?.colorSettingChanged() } },
             s.$subtitleFontSize.sink { [weak self] v in self?.playerView.subtitleScale = v },
             s.$autoCrop.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.autoCropChanged() } },
+            s.$brawLook.dropFirst().sink { [weak self] v in
+                DispatchQueue.main.async {
+                    guard let self, let e = self.engine, !e.looks.isEmpty else { return }
+                    let id = BRAWEngine.resolve(v, in: e.looks)
+                    let changed = id != e.look
+                    e.setLook(id)
+                    self.thumbnails?.brawLook = id
+                    self.updateTitleTags()
+                    if changed, self.window?.isKeyWindow == true, let l = e.looks.first(where: { $0.id == id }) {
+                        self.playerView.flash("Look: \(l.title)")
+                    }
+                }
+            },
             s.$hdrEnabled.dropFirst().sink { [weak self] v in
                 DispatchQueue.main.async { self?.engine?.setHDR(v); self?.titleTags.hdrOutput = v; self?.playerView.flash(v ? "HDR on" : "HDR off (tone-mapped to SDR)") }
             },
@@ -1139,11 +1166,12 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     func windowDidBecomeKey(_ notification: Notification) {
         if settings.colorOwner !== self { claimColorSliders() }
-        if let engine { settings.nowPlayingHDR = engine.isHDRVideo }
+        if let engine { settings.nowPlayingHDR = engine.isHDRVideo; settings.nowPlayingLooks = engine.looks }
     }
 
     func windowWillClose(_ notification: Notification) {
         settings.nowPlayingHDR = nil
+        settings.nowPlayingLooks = []
         if liveFullScreen != nil { NSApp.presentationOptions = []; liveFullScreen = nil }
         saveResumePosition()
         closeEngine()

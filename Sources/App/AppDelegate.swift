@@ -123,7 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openDocument(_ sender: Any?) {
         let p = NSOpenPanel()
-        p.allowedContentTypes = [.movie, .audiovisualContent, .video, .audio] + ["mkv", "webm", "ts", "m2ts", "avi", "flv", "ogv"].compactMap { UTType(filenameExtension: $0) }
+        p.allowedContentTypes = [.movie, .audiovisualContent, .video, .audio] + ["mkv", "webm", "ts", "m2ts", "avi", "flv", "ogv", "braw"].compactMap { UTType(filenameExtension: $0) }
         p.allowsMultipleSelection = false
         if p.runModal() == .OK, let u = p.url { openURLs([u]) }
     }
@@ -203,6 +203,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.addItem(item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
         view.addItem(.separator())
         view.addItem(item("Crop Black Bars   ( C )", #selector(PlayerWindowController.toggleAutoCrop(_:))))
+        view.addItem(item("Next RAW Look   ( U )", #selector(PlayerWindowController.cycleLook(_:))))
         view.addItem(item("Video, Audio & Subtitle Settings", #selector(PlayerWindowController.toggleSettingsSidebar(_:)), "s", [.command, .control]))
         view.addItem(.separator())
         view.addItem(item("Half Size", #selector(PlayerWindowController.halfSize(_:)), "0"))

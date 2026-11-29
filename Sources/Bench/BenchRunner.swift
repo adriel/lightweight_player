@@ -87,6 +87,7 @@ final class BenchRunner: NSObject, NSApplicationDelegate {
 
         let e = Int(el)
         hdrToggles(at: el)
+        lutToggles(at: el)
         // Loop test: jump to 3 s before the end once, then just watch the position.
         if loopTest {
             if e == 3, engine.duration > 0 { engine.seek(to: engine.duration - 3, accurate: true) }
@@ -123,7 +124,42 @@ final class BenchRunner: NSObject, NSApplicationDelegate {
             emit(["event": "hdr", "on": hdrOn, "pos": round2(engine.currentTime)])
         }
     }
-    var scriptedSeeks: Bool { hdrTimes.isEmpty && ProcessInfo.processInfo.environment["LP_BENCH_PAUSE"] == nil }
+    var scriptedSeeks: Bool { hdrTimes.isEmpty && lutTimes.isEmpty && ProcessInfo.processInfo.environment["LP_BENCH_PAUSE"] == nil }
+
+    // LP_BENCH_LOOK=2,4: switch to the next look (Blackmagic RAW: LUT → HDR → log) at those seconds; logs the frame on
+    // screen half a second later (format, transfer function, centre pixel / luma), so the change is visible in the log.
+    let lutTimes = (ProcessInfo.processInfo.environment["LP_BENCH_LOOK"] ?? "").split(separator: ",").compactMap { Double($0) }
+    var lutDone = 0
+    func lutToggles(at el: Double) {
+        while lutDone < lutTimes.count, el >= lutTimes[lutDone] - 0.01, !engine.looks.isEmpty {
+            lutDone += 1
+            let looks = engine.looks
+            let i = looks.firstIndex { $0.id == engine.look } ?? 0
+            let next = looks[(i + 1) % looks.count].id
+            engine.setLook(next)
+            emit(["event": "look", "look": next, "pos": round2(engine.currentTime)])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.engine.snapshotFrame { pb in
+                    guard let self, let pb else { return }
+                    CVPixelBufferLockBaseAddress(pb, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                    let fmt = CVPixelBufferGetPixelFormatType(pb)
+                    let tf = (CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) as? String) ?? "-"
+                    var info: [String: Any] = ["event": "lookFrame", "look": next, "format": fmt.fourCCString, "transfer": tf]
+                    if fmt == kCVPixelFormatType_32BGRA, let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) {
+                        let p = base + CVPixelBufferGetBytesPerRow(pb) * (CVPixelBufferGetHeight(pb) / 2) + 4 * (CVPixelBufferGetWidth(pb) / 2)
+                        info["bgr"] = [p[0], p[1], p[2]].map(Int.init)
+                    } else if CVPixelBufferIsPlanar(pb), let y = CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt16.self) {
+                        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0) / 2
+                        var mx = 0
+                        for r in 0..<CVPixelBufferGetHeightOfPlane(pb, 0) { for x in 0..<CVPixelBufferGetWidthOfPlane(pb, 0) { mx = max(mx, Int(y[r * stride + x] >> 6)) } }
+                        info["lumaMax10bit"] = mx
+                    }
+                    self.emit(info)
+                }
+            }
+        }
+    }
 
     func finish() {
         timer?.invalidate()

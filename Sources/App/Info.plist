@@ -82,6 +82,13 @@
       <key>LSItemContentTypes</key><array><string>com.adobe.flash.video</string></array>
     </dict>
     <dict>
+      <key>CFBundleTypeName</key><string>Blackmagic RAW</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeIconFile</key><string>doc-braw</string>
+      <key>LSItemContentTypes</key><array><string>com.blackmagic-design.braw-movie</string></array>
+    </dict>
+    <dict>
       <key>CFBundleTypeName</key><string>Video</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
@@ -109,6 +116,15 @@
       <key>UTTypeTagSpecification</key><dict>
         <key>public.filename-extension</key><array><string>webm</string></array>
         <key>public.mime-type</key><array><string>video/webm</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.blackmagic-design.braw-movie</string>
+      <key>UTTypeDescription</key><string>Blackmagic RAW</string>
+      <key>UTTypeIconFile</key><string>doc-braw</string>
+      <key>UTTypeConformsTo</key><array><string>public.movie</string></array>
+      <key>UTTypeTagSpecification</key><dict>
+        <key>public.filename-extension</key><array><string>braw</string></array>
       </dict>
     </dict>
     <dict>

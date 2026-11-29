@@ -18,6 +18,7 @@ import UniformTypeIdentifiers
         .init(id: "avi", name: "AVI", extensions: ".avi", typeID: UTType.avi.identifier, icon: "doc-avi"),
         .init(id: "ts", name: "MPEG transport stream", extensions: ".ts .m2ts .mts", typeID: UTType.mpeg2TransportStream.identifier, icon: "doc-ts"),
         .init(id: "flv", name: "Flash Video", extensions: ".flv", typeID: "com.adobe.flash.video", icon: "doc-flv"),
+        .init(id: "braw", name: "Blackmagic RAW", extensions: ".braw", typeID: "com.blackmagic-design.braw-movie", icon: "doc-braw"),
     ]
 
     @Published private(set) var handlers: [String: URL] = [:]

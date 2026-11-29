@@ -9,6 +9,7 @@ enum EngineKind: String, CaseIterable {
     case avplayerExt = "B"     // AVPlayer + our Matroska MediaExtension format reader
     case sampleBuffer = "C"    // libavformat demux -> AVSampleBufferDisplayLayer / AudioRenderer (VideoToolbox decode)
     case mpv = "D"             // libmpv (IINA's engine), hwdec=videotoolbox, OpenGL render API
+    case braw = "R"            // Blackmagic RAW SDK (Metal) -> AVSampleBufferDisplayLayer / AudioRenderer
 
     /// Short name for the title bar tag.
     var tagName: String {
@@ -17,6 +18,7 @@ enum EngineKind: String, CaseIterable {
         case .avplayerExt: "AVF + Extension"
         case .sampleBuffer: "FFmpeg"
         case .mpv: "mpv"
+        case .braw: "Blackmagic RAW"
         }
     }
 
@@ -26,6 +28,7 @@ enum EngineKind: String, CaseIterable {
         case .avplayerExt: "AVPlayer+MKVExt"
         case .sampleBuffer: "FFdemux+AVSBDL"
         case .mpv: "libmpv"
+        case .braw: "BRAW SDK+AVSBDL"
         }
     }
 }
@@ -92,6 +95,17 @@ protocol PlayerEngine: AnyObject {
     var audioDecoding: (codec: String, decoder: String)? { get }
     /// "Dolby Vision", "HDR10", "HLG" (nil for SDR).
     var hdrFormat: String? { get }
+    /// Ways the picture can be rendered from the file (Blackmagic RAW: clip LUT / HDR / log); empty = no choice.
+    var looks: [LookOption] { get }
+    /// The look in use (an id from `looks`).
+    var look: String? { get }
+    func setLook(_ id: String)
+}
+
+struct LookOption: Equatable, Identifiable {
+    let id: String
+    let title: String
+    let detail: String
 }
 
 extension PlayerEngine {
@@ -110,6 +124,9 @@ extension PlayerEngine {
     var videoDecoding: VideoDecodingInfo? { nil }
     var audioDecoding: (codec: String, decoder: String)? { nil }
     var hdrFormat: String? { nil }
+    var looks: [LookOption] { [] }
+    var look: String? { nil }
+    func setLook(_ id: String) {}
     func scrub(to seconds: Double, forward: Bool) { seek(to: seconds, accurate: false) }
     var buffering: (progress: Double, bytesPerSecond: Double)? { nil }
     var audioTracks: [AudioTrackInfo] { [] }
@@ -165,6 +182,7 @@ struct ChapterInfo: Equatable {
 }
 
 func makeEngine(for url: URL) -> PlayerEngine {
+    if url.isFileURL && url.pathExtension.lowercased() == "braw" { return BRAWEngine() }
     let native: Set<String> = ["mp4", "m4v", "mov", "qt", "3gp"]
     if url.isFileURL && native.contains(url.pathExtension.lowercased()) {
         // Unindexed fragmented MP4 (e.g. Twitch VOD downloads): AVFoundation scans every fragment before playing

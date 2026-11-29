@@ -44,6 +44,12 @@ final class Settings: ObservableObject {
     var controlBarX: Double { get { d.object(forKey: "controlBarX") as? Double ?? .nan } set { d.set(newValue, forKey: "controlBarX") } }
     var controlBarY: Double { get { d.object(forKey: "controlBarY") as? Double ?? .nan } set { d.set(newValue, forKey: "controlBarY") } }
 
+    /// Blackmagic RAW look, for every clip: "lut" (its built-in LUT, SDR), "hdr" (Rec.2100 PQ) or "log" (its own
+    /// gamma, no LUT). A clip without the chosen look shows the nearest one it has.
+    @Published var brawLook: String { didSet { d.set(brawLook, forKey: "brawLook") } }
+    /// Looks the frontmost player's video offers (empty = not BRAW). Not persisted; shows the look picker.
+    @Published var nowPlayingLooks: [LookOption] = []
+
     /// Whether the video in the frontmost player is HDR (nil = nothing playing). Not persisted; greys out the
     /// HDR switch for SDR video.
     @Published var nowPlayingHDR: Bool?
@@ -90,7 +96,7 @@ final class Settings: ObservableObject {
         d.register(defaults: [
             "seekStep": 5.0, "longSeekStep": 30.0, "volumeStep": 5.0, "accurateSeek": true, "resumePlayback": true, "keepHistory": true,
             "volume": 1.0, "controlsHideDelay": 2.0,
-            "autoCrop": true, "hdrEnabled": true, "fullScreenCoversNotch": false, "nativeFullScreen": false, "brightness": 0.0, "gamma": 1.0, "contrast": 1.0,
+            "autoCrop": true, "hdrEnabled": true, "brawLook": "lut", "fullScreenCoversNotch": false, "nativeFullScreen": false, "brightness": 0.0, "gamma": 1.0, "contrast": 1.0,
             "subtitleMode": SubtitleMode.forcedOnly.rawValue, "subtitleFontSize": 1.0, "loadSidecarSubtitles": true, "dtsCoreOnly": false, "useMediaExtensions": false,
             "thumbnailsEnabled": true, "thumbnailsForStreams": false, "thumbnailSize": 240, "thumbnailSharp": true,
             "thumbnailCacheMB": 300, "thumbnailCacheDays": 30,
@@ -106,6 +112,7 @@ final class Settings: ObservableObject {
         controlsHideDelay = d.double(forKey: "controlsHideDelay")
         autoCrop = d.bool(forKey: "autoCrop")
         hdrEnabled = d.bool(forKey: "hdrEnabled")
+        brawLook = d.string(forKey: "brawLook") ?? "lut"
         fullScreenCoversNotch = d.bool(forKey: "fullScreenCoversNotch")
         nativeFullScreen = d.bool(forKey: "nativeFullScreen")
         d.removeObject(forKey: "brightness"); d.removeObject(forKey: "gamma"); d.removeObject(forKey: "contrast")   // old global values

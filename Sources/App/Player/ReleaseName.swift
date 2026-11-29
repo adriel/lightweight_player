@@ -18,7 +18,7 @@ struct ReleaseName: Equatable {
     init?(fileName: String) {
         var name = fileName.removingPercentEncoding ?? fileName
         let ext = (name as NSString).pathExtension.lowercased()
-        let videoExts: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "wmv", "flv"]
+        let videoExts: Set<String> = ["mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "wmv", "flv", "braw"]
         if videoExts.contains(ext) { name = (name as NSString).deletingPathExtension; container = ext.uppercased() }
         // Drop the release group ("-GROUP") and bracketed tags.
         if let r = name.range(of: #"-[A-Za-z0-9]+$"#, options: .regularExpression) { name.removeSubrange(r) }

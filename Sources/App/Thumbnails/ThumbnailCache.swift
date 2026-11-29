@@ -16,7 +16,8 @@ enum ThumbnailCache {
 
     /// Folder for one video at one thumbnail width. Files: size + modification date in the key, so a replaced
     /// file gets fresh thumbnails. Streams: the URL without credentials.
-    static func folder(for url: URL, pixelWidth: Int) -> URL {
+    /// `variant` separates differently processed thumbnails of the same file (BRAW with its LUT off).
+    static func folder(for url: URL, pixelWidth: Int, variant: String = "") -> URL {
         var id: String
         if url.isFileURL {
             let a = try? FileManager.default.attributesOfItem(atPath: url.path)
@@ -28,6 +29,7 @@ enum ThumbnailCache {
             c?.user = nil; c?.password = nil
             id = c?.string ?? url.absoluteString
         }
+        if !variant.isEmpty { id += "|" + variant }
         let hash = SHA256.hash(data: Data(id.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent("\(hash)-\(pixelWidth)", isDirectory: true)
     }

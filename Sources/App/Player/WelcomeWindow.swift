@@ -111,7 +111,7 @@ struct WelcomeView: View {
 
     private func icon(for e: PlaybackHistory.Entry) -> NSImage {
         let ext = (e.name as NSString).pathExtension.lowercased()
-        let map = ["mkv": "doc-mkv", "mp4": "doc-mp4", "m4v": "doc-m4v", "mov": "doc-mov", "webm": "doc-webm", "avi": "doc-avi",
+        let map = ["mkv": "doc-mkv", "braw": "doc-braw", "mp4": "doc-mp4", "m4v": "doc-m4v", "mov": "doc-mov", "webm": "doc-webm", "avi": "doc-avi",
                    "ts": "doc-ts", "m2ts": "doc-ts", "mts": "doc-ts", "flv": "doc-flv"]
         if !e.isFile { return NSImage(systemSymbolName: "globe", accessibilityDescription: nil) ?? NSImage() }
         return Bundle.main.image(forResource: map[ext] ?? "doc-video") ?? NSImage()

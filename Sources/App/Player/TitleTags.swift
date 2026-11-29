@@ -36,7 +36,7 @@ struct TitleTagsView: View {
                         title: "Playback engine", rows: [
                             ("Engine", e.name),
                             ("Pipeline", e.detail),
-                            ("Used for", e.name == "FFmpeg" ? "MKV, WebM, TS, network streams and fragmented MP4" : "Local MP4, M4V and MOV files, HLS (YouTube, Twitch)"),
+                            ("Used for", e.name == "FFmpeg" ? "MKV, WebM, TS, network streams and fragmented MP4" : e.name == "Blackmagic RAW" ? "Blackmagic RAW (.braw) clips" : "Local MP4, M4V and MOV files, HLS (YouTube, Twitch)"),
                         ])
             }
             if let d = model.decoding {
@@ -45,7 +45,7 @@ struct TitleTagsView: View {
                         title: d.hardware ? "Hardware decoding" : "Software decoding", rows: [
                             ("Video", d.codec),
                             ("Decoder", d.decoder),
-                            ("Runs on", d.hardware ? "Apple media engine (low power)" : "CPU"),
+                            ("Runs on", d.decoder.contains("Metal") ? "GPU (Metal) + CPU" : d.hardware ? "Apple media engine (low power)" : "CPU"),
                         ] + (model.audio.map { [("Audio", $0.codec), ("Decoder", $0.decoder)] } ?? []))
             }
             if let h = model.hdr {

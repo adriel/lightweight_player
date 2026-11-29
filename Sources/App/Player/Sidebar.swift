@@ -75,10 +75,14 @@ struct SidebarView: View {
             }
             section("Picture") {
                 toggle("Crop black bars", isOn: $settings.autoCrop, detail: "Removes letterbox / pillarbox bars automatically (C)")
-                toggle("HDR", isOn: hdrBinding,
-                       detail: settings.nowPlayingHDR == false ? "This video is SDR" :
-                               settings.hdrEnabled ? "HDR video uses the display's extra brightness" : "HDR video is tone-mapped to SDR")
-                    .disabled(settings.nowPlayingHDR == false)
+                if settings.nowPlayingLooks.isEmpty {
+                    toggle("HDR", isOn: hdrBinding,
+                           detail: settings.nowPlayingHDR == false ? "This video is SDR" :
+                                   settings.hdrEnabled ? "HDR video uses the display's extra brightness" : "HDR video is tone-mapped to SDR")
+                        .disabled(settings.nowPlayingHDR == false)
+                } else {
+                    lookPicker
+                }
             }
             section("Colour") {
                 slider("Brightness", value: $settings.brightness, range: -0.5...0.5, neutral: 0, format: { String(format: "%+.2f", $0) })
@@ -90,6 +94,23 @@ struct SidebarView: View {
                     Button("Reset") { settings.resetColor() }.disabled(!settings.hasColorAdjustments).controlSize(.small)
                 }
             }
+        }
+    }
+
+    /// Blackmagic RAW: how the raw is rendered (replaces the HDR switch, which the HDR look covers).
+    private var lookPicker: some View {
+        let looks = settings.nowPlayingLooks
+        let current = BRAWEngine.resolve(settings.brawLook, in: looks)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("RAW look")
+            Picker("RAW look", selection: Binding(get: { current }, set: { settings.brawLook = $0 })) {
+                ForEach(looks) { Text($0.title).tag($0.id) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text((looks.first { $0.id == current }?.detail ?? "") + " (U)")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

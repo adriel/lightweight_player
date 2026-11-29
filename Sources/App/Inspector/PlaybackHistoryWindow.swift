@@ -119,7 +119,7 @@ struct PlaybackHistoryView: View {
     }
     private func icon(_ e: PlaybackHistory.Entry) -> NSImage {
         if !e.isFile { return NSImage(systemSymbolName: "globe", accessibilityDescription: nil) ?? NSImage() }
-        let map = ["mkv": "doc-mkv", "mp4": "doc-mp4", "m4v": "doc-m4v", "mov": "doc-mov", "webm": "doc-webm", "avi": "doc-avi",
+        let map = ["mkv": "doc-mkv", "braw": "doc-braw", "mp4": "doc-mp4", "m4v": "doc-m4v", "mov": "doc-mov", "webm": "doc-webm", "avi": "doc-avi",
                    "ts": "doc-ts", "m2ts": "doc-ts", "mts": "doc-ts", "flv": "doc-flv"]
         return Bundle.main.image(forResource: map[(e.name as NSString).pathExtension.lowercased()] ?? "doc-video") ?? NSImage()
     }
