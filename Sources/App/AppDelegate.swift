@@ -230,6 +230,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audio.addItem(item("Next Audio Track   ( A )", #selector(PlayerWindowController.cycleAudioTrack(_:))))
         main.addItem(withTitle: "Audio", action: nil, keyEquivalent: "").submenu = audio
 
+        // Like IINA's Subtitles menu.
+        let subs = NSMenu(title: "Subtitles")
+        let subTracks = NSMenuItem(title: "Subtitle Track", action: nil, keyEquivalent: "")
+        subTracks.submenu = NSMenu(title: "Subtitle Track"); subTracks.submenu?.delegate = self; subTracks.submenu?.identifier = .init("subtitleTracks")
+        subs.addItem(subTracks)
+        subs.addItem(item("Next Subtitle Track   ( S )", #selector(PlayerWindowController.nextSubtitleTrack(_:))))
+        subs.addItem(item("Load External Subtitle…", #selector(PlayerWindowController.loadSubtitleFile(_:)), "l", [.command, .shift]))
+        subs.addItem(.separator())
+        let size = NSMenuItem(title: "Text Size", action: nil, keyEquivalent: "")
+        size.submenu = NSMenu(title: "Text Size")
+        size.submenu?.addItem(item("Bigger", #selector(PlayerWindowController.increaseSubtitleSize(_:)), "=", [.command, .option]))
+        size.submenu?.addItem(item("Smaller", #selector(PlayerWindowController.decreaseSubtitleSize(_:)), "-", [.command, .option]))
+        size.submenu?.addItem(item("Reset", #selector(PlayerWindowController.resetSubtitleSize(_:))))
+        subs.addItem(size)
+        let delay = NSMenuItem(title: "Delay", action: nil, keyEquivalent: "")
+        delay.submenu = NSMenu(title: "Delay")
+        delay.submenu?.addItem(item("Later by 0.1 s   ( X )", #selector(PlayerWindowController.increaseSubtitleDelay(_:))))
+        delay.submenu?.addItem(item("Earlier by 0.1 s   ( Z )", #selector(PlayerWindowController.decreaseSubtitleDelay(_:))))
+        delay.submenu?.addItem(item("Reset", #selector(PlayerWindowController.resetSubtitleDelay(_:))))
+        subs.addItem(delay)
+        subs.addItem(.separator())
+        subs.addItem(item("Subtitle Settings…", #selector(PlayerWindowController.showSubtitleSettings(_:))))
+        main.addItem(withTitle: "Subtitles", action: nil, keyEquivalent: "").submenu = subs
+
         let window = NSMenu(title: "Window")
         window.addItem(item("Inspector", #selector(toggleInspector(_:)), "i", target: self))
         window.addItem(item("Welcome to LightPlayer", #selector(showWelcome(_:)), "1", [.command, .shift], target: self))
@@ -243,12 +267,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 extension AppDelegate: NSMenuDelegate {
-    /// Fills the Audio Track / Chapters submenus from the frontmost player when they open.
+    /// Fills the Audio Track / Subtitle Track / Chapters submenus from the frontmost player when they open.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let player = players.first { $0.window?.isKeyWindow == true } ?? players.first { $0.window?.isMainWindow == true }
-        let items = menu.identifier?.rawValue == "chapters" ? player?.chapterItems() ?? [] : player?.audioTrackItems() ?? []
-        if items.isEmpty { menu.addItem(withTitle: menu.identifier?.rawValue == "chapters" ? "No Chapters" : "No Audio Tracks", action: nil, keyEquivalent: "") }
+        let (items, empty): ([NSMenuItem], String) = switch menu.identifier?.rawValue {
+        case "chapters": (player?.chapterItems() ?? [], "No Chapters")
+        case "subtitleTracks": (player?.subtitleTrackItems() ?? [], "No Video")
+        default: (player?.audioTrackItems() ?? [], "No Audio Tracks")
+        }
+        if items.isEmpty { menu.addItem(withTitle: empty, action: nil, keyEquivalent: "") }
         items.forEach(menu.addItem)
     }
 }

@@ -13,10 +13,12 @@ final class SidebarModel: ObservableObject {
     @Published var subtitleTracks: [Track] = []
     @Published var selectedSubtitle: Int?
     @Published var loop = false              // replay the video from the start when it ends
+    @Published var subtitleDelay = 0.0       // seconds, this video only (positive = later)
 
     var onPickAudio: ((Int) -> Void)?
     var onPickSubtitle: ((Int?) -> Void)?
     var onLoadSubtitle: (() -> Void)?
+    var onSubtitleDelay: ((Double) -> Void)?   // step (0 = reset)
     var onClose: (() -> Void)?
 }
 
@@ -121,6 +123,23 @@ struct SidebarView: View {
                 trackList([SidebarModel.Track(id: -1, name: "Off", detail: "")] + model.subtitleTracks,
                           selected: model.selectedSubtitle ?? -1) { model.onPickSubtitle?($0 < 0 ? nil : $0) }
                 Button("Load Subtitle File…") { model.onLoadSubtitle?() }.controlSize(.small).padding(.top, 4)
+            }
+            section("Timing") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Delay")
+                        Text("Later (X) or earlier (Z), this video only").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { model.onSubtitleDelay?(-0.1) } label: { Image(systemName: "minus") }.controlSize(.small)
+                    Text(String(format: "%+.1f s", model.subtitleDelay)).monospacedDigit().frame(width: 50)
+                        .foregroundStyle(model.subtitleDelay == 0 ? Color.secondary : Color.primary)
+                    Button { model.onSubtitleDelay?(0.1) } label: { Image(systemName: "plus") }.controlSize(.small)
+                }
+                .contextMenu { Button("Reset Delay") { model.onSubtitleDelay?(0) } }
+            }
+            section("Appearance") {
+                slider("Text size", value: $settings.subtitleFontSize, range: 0.6...2.0, neutral: 1, format: { String(format: "%.0f%%", $0 * 100) })
             }
         }
     }

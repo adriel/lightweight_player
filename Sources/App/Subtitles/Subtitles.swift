@@ -32,6 +32,16 @@ struct SubtitleTrackInfo: Identifiable, Equatable {
         if kind == .unsupported { s += " — not supported" }
         return s
     }
+
+    /// "#3 [English] SDH – Forced  (SUBRIP)"; see TrackLabel.
+    func label(number: Int) -> String {
+        var t = title
+        if isForced && !t.localizedCaseInsensitiveContains("forced") { t += t.isEmpty ? "Forced" : " – Forced" }
+        var s = TrackLabel.make(number: number, language: language, title: t, detail: externalURL == nil ? codec.uppercased() : "")
+        if externalURL != nil { s += "  (external)" }
+        if kind == .unsupported { s += " — not supported" }
+        return s
+    }
 }
 
 enum SubtitleText {

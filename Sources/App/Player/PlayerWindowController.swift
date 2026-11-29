@@ -59,7 +59,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let sb = playerView.sidebar.model
         sb.onPickAudio = { [weak self] id in self?.setAudioTrack(id) }
         sb.onPickSubtitle = { [weak self] id in self?.selectSubtitle(id) }
-        sb.onLoadSubtitle = { [weak self] in self?.loadSubtitleFile() }
+        sb.onLoadSubtitle = { [weak self] in self?.loadSubtitleFile(nil) }
+        sb.onSubtitleDelay = { [weak self] d in self?.changeSubtitleDelay(by: d) }
         sb.onClose = { [weak self] in self?.playerView.setSidebarShown(false) }
         titleTags.onCropSettings = { (NSApp.delegate as? AppDelegate)?.showSettings(nil) }
         // Re-fit the title and the tag area whenever a tag changes (so nothing runs off the right edge).
@@ -417,8 +418,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let now = engine.currentTime
         playerView.setBuffering(engine.buffering)
         if selectedSubtitle != nil {
-            playerView.showSubtitle(engine.cues.text(at: now))
-            playerView.showBitmaps(engine.cues.bitmaps(at: now), videoSize: engine.naturalSize)
+            let t = now - subtitleDelay                  // positive delay: subtitles appear later
+            playerView.showSubtitle(engine.cues.text(at: t))
+            playerView.showBitmaps(engine.cues.bitmaps(at: t), videoSize: engine.naturalSize)
         }
         // Control bar only needs ~4 Hz, and nothing at all while hidden.
         if controlsVisible && tickCount % 2 == 0 {
@@ -531,6 +533,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case "l": toggleLoop(nil); return true
         case "s": cycleSubtitles(); return true
         case "a": cycleAudioTrack(nil); return true
+        case "z": changeSubtitleDelay(by: -0.1); return true
+        case "x": changeSubtitleDelay(by: 0.1); return true
         case ".": stepForward(nil); return true
         case ",": stepBackward(nil); return true
         default: break
@@ -629,18 +633,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             menu.addItem(.separator())
             menu.addItem(NSMenuItem.sectionHeader(title: "Subtitles"))
         }
-        let off = NSMenuItem(title: "Off", action: #selector(pickSubtitle(_:)), keyEquivalent: "")
-        off.tag = -1; off.target = self; off.state = selectedSubtitle == nil ? .on : .off
-        menu.addItem(off)
+        for item in subtitleTrackItems() { menu.addItem(item) }
         menu.addItem(.separator())
-        for t in subtitleTracks {
-            let item = NSMenuItem(title: t.displayName, action: t.kind != .unsupported ? #selector(pickSubtitle(_:)) : nil, keyEquivalent: "")
-            item.tag = t.id; item.target = self
-            item.state = selectedSubtitle == t.id ? .on : .off
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        let load = NSMenuItem(title: "Load Subtitle File…", action: #selector(loadSubtitleFile), keyEquivalent: "")
+        let load = NSMenuItem(title: "Load Subtitle File…", action: #selector(loadSubtitleFile(_:)), keyEquivalent: "")
         load.target = self
         menu.addItem(load)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
@@ -666,10 +661,11 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     /// Keeps the sidebar's track lists in step with the engine and the current selections.
     private func refreshSidebar() {
         let sb = playerView.sidebar.model
-        sb.audioTracks = (engine?.audioTracks ?? []).map { .init(id: $0.id, name: $0.displayName, detail: "") }
+        sb.audioTracks = (engine?.audioTracks ?? []).enumerated().map { .init(id: $1.id, name: $1.label(number: $0 + 1), detail: "") }
         sb.selectedAudio = engine?.selectedAudioTrack
-        sb.subtitleTracks = subtitleTracks.map { .init(id: $0.id, name: $0.displayName, detail: $0.codec.uppercased(), enabled: $0.kind != .unsupported) }
+        sb.subtitleTracks = subtitleTracks.enumerated().map { .init(id: $1.id, name: $1.label(number: $0 + 1), detail: "", enabled: $1.kind != .unsupported) }
         sb.selectedSubtitle = selectedSubtitle
+        sb.subtitleDelay = subtitleDelay
     }
 
     // MARK: Subtitles
@@ -677,6 +673,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     private func setupSubtitles() {
         guard let engine else { return }
         subtitleTracks = engine.subtitleTracks
+        subtitleDelay = 0
         externalCues.removeAll()
         if let url = currentURL, settings.loadSidecarSubtitles {
             for (i, f) in SubtitleFileParser.sidecars(for: url).enumerated() {
@@ -716,6 +713,50 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     }
 
     @objc private func pickSubtitle(_ item: NSMenuItem) { selectSubtitle(item.tag < 0 ? nil : item.tag) }
+
+    /// "<None>" plus every subtitle track, IINA-style (menu bar Subtitles › Subtitle Track and the control bar).
+    func subtitleTrackItems() -> [NSMenuItem] {
+        guard engine != nil else { return [] }
+        let off = NSMenuItem(title: "<None>", action: #selector(pickSubtitle(_:)), keyEquivalent: "")
+        off.tag = -1; off.target = self; off.state = selectedSubtitle == nil ? .on : .off
+        return [off] + subtitleTracks.enumerated().map { n, t in
+            let item = NSMenuItem(title: t.label(number: n + 1), action: t.kind != .unsupported ? #selector(pickSubtitle(_:)) : nil, keyEquivalent: "")
+            item.tag = t.id; item.target = self
+            item.state = selectedSubtitle == t.id ? .on : .off
+            return item
+        }
+    }
+    private func subtitleName(_ id: Int?) -> String {
+        guard let id, let n = subtitleTracks.firstIndex(where: { $0.id == id }) else { return "Off" }
+        return subtitleTracks[n].label(number: n + 1)
+    }
+
+    @objc func nextSubtitleTrack(_ sender: Any?) { cycleSubtitles() }
+
+    // Subtitle delay (this video only; positive = later) and text size (all videos, Settings › Subtitles).
+    private var subtitleDelay = 0.0
+    private func changeSubtitleDelay(by d: Double) {
+        subtitleDelay = d == 0 ? 0 : ((subtitleDelay + d) * 10).rounded() / 10
+        refreshSidebar()
+        playerView.flash(subtitleDelay == 0 ? "Subtitle delay: 0 s" : String(format: "Subtitle delay: %+.1f s", subtitleDelay))
+    }
+    @objc func increaseSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: 0.1) }
+    @objc func decreaseSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: -0.1) }
+    @objc func resetSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: 0) }
+
+    private func changeSubtitleSize(_ d: Double?) {
+        settings.subtitleFontSize = d.map { min(2.0, max(0.6, ((settings.subtitleFontSize + $0) * 10).rounded() / 10)) } ?? 1
+        playerView.flash(String(format: "Subtitle size: %.0f%%", settings.subtitleFontSize * 100))
+    }
+    @objc func increaseSubtitleSize(_ sender: Any?) { changeSubtitleSize(0.1) }
+    @objc func decreaseSubtitleSize(_ sender: Any?) { changeSubtitleSize(-0.1) }
+    @objc func resetSubtitleSize(_ sender: Any?) { changeSubtitleSize(nil) }
+
+    /// Subtitles › Subtitle Settings: the sidebar on its Subtitles tab.
+    @objc func showSubtitleSettings(_ sender: Any?) {
+        playerView.sidebar.model.tab = .subtitles
+        showSidebar()
+    }
 
     // MARK: Title bar tags
 
@@ -786,6 +827,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         if item.action == #selector(showCurrentFileInFinder(_:)) { return currentURL?.isFileURL == true }
         if item.action == #selector(toggleAutoCrop(_:)) { item.state = settings.autoCrop ? .on : .off }
         if item.action == #selector(toggleLoop(_:)) { item.state = playerView.sidebar.model.loop ? .on : .off; return engine != nil }
+        let needsVideo: [Selector] = [#selector(nextSubtitleTrack(_:)), #selector(loadSubtitleFile(_:)), #selector(increaseSubtitleDelay(_:)),
+                                      #selector(decreaseSubtitleDelay(_:)), #selector(resetSubtitleDelay(_:)), #selector(showSubtitleSettings(_:)),
+                                      #selector(cycleAudioTrack(_:))]
+        if let a = item.action, needsVideo.contains(a) { return engine != nil }
         return true
     }
 
@@ -798,8 +843,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     func audioTrackItems() -> [NSMenuItem] {
         guard let engine else { return [] }
-        return engine.audioTracks.map { t in
-            let i = NSMenuItem(title: t.displayName, action: #selector(pickAudioTrack(_:)), keyEquivalent: "")
+        return engine.audioTracks.enumerated().map { n, t in
+            let i = NSMenuItem(title: t.label(number: n + 1), action: #selector(pickAudioTrack(_:)), keyEquivalent: "")
             i.tag = t.id; i.target = self
             i.state = engine.selectedAudioTrack == t.id ? .on : .off
             return i
@@ -813,9 +858,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         setAudioTrack(ids[(i + 1) % ids.count])
     }
     private func setAudioTrack(_ id: Int) {
-        guard let engine, let t = engine.audioTracks.first(where: { $0.id == id }) else { return }
+        guard let engine, let n = engine.audioTracks.firstIndex(where: { $0.id == id }) else { return }
         engine.selectAudioTrack(id)
-        playerView.flash("Audio: " + t.displayName)
+        playerView.flash("Audio: " + engine.audioTracks[n].label(number: n + 1))
         refreshSidebar()
     }
 
@@ -882,10 +927,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let i = ids.firstIndex(of: selectedSubtitle) ?? 0
         let next = ids[(i + 1) % ids.count]
         selectSubtitle(next)
-        playerView.flash("Subtitles: " + (next.flatMap { id in subtitleTracks.first { $0.id == id }?.displayName } ?? "Off"))
+        playerView.flash("Subtitles: " + subtitleName(next))
     }
 
-    @objc func loadSubtitleFile() {
+    @objc func loadSubtitleFile(_ sender: Any?) {
         let p = NSOpenPanel()
         p.allowedContentTypes = ["srt", "vtt", "ass", "ssa"].compactMap { UTType(filenameExtension: $0) }
         p.beginSheetModal(for: window!) { [weak self] r in

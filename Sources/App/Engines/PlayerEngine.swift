@@ -152,6 +152,28 @@ struct AudioTrackInfo: Identifiable, Equatable {
     }
 }
 
+/// IINA-style track names for menus and lists: "#2 [English] TrueHD Atmos 7.1  (TRUEHD 7.1)" — the track's position,
+/// its language, then its own title.
+enum TrackLabel {
+    static func languageName(_ code: String?) -> String? {
+        guard let code, !code.isEmpty, code != "und" else { return nil }
+        return Locale.current.localizedString(forLanguageCode: code) ?? code
+    }
+    static func make(number: Int, language: String?, title: String, detail: String) -> String {
+        var s = "#\(number)"
+        let lang = languageName(language)
+        if let lang { s += " [\(lang)]" }
+        let title = title.caseInsensitiveCompare(lang ?? "") == .orderedSame ? "" : title   // not "[English] English"
+        if !title.isEmpty { s += " " + title }
+        if !detail.isEmpty { s += title.isEmpty ? " " + detail : "  (\(detail))" }
+        return s
+    }
+}
+
+extension AudioTrackInfo {
+    func label(number: Int) -> String { TrackLabel.make(number: number, language: language, title: title, detail: detail) }
+}
+
 struct VideoDecodingInfo: Equatable {
     let hardware: Bool
     let codec: String           // "HEVC", "AV1", …
