@@ -60,7 +60,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         sb.onPickAudio = { [weak self] id in self?.setAudioTrack(id) }
         sb.onPickSubtitle = { [weak self] id in self?.selectSubtitle(id) }
         sb.onLoadSubtitle = { [weak self] in self?.loadSubtitleFile() }
-        sb.onClose = { [weak self] in self?.playerView.setSidebarShown(false) }
+        sb.onClose = { [weak self] in self?.setSidebar(false) }
         titleTags.onCropSettings = { (NSApp.delegate as? AppDelegate)?.showSettings(nil) }
         // Re-fit the title and the tag area whenever a tag changes (so nothing runs off the right edge).
         tagObserver = titleTags.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.fitTitle() } }
@@ -265,16 +265,22 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     private func sizeWindowToVideo() {
         guard let window, let engine, !isFullScreen else { return }
+        undockSidebar(animated: false)
         let size = displaySize(engine.naturalSize)
         guard size.width > 0, size.height > 0 else { return }
         // fullSizeContentView: the content view covers the whole frame, so frame size == video size.
         window.aspectRatio = size
         let screen = (window.screen ?? NSScreen.main)!.visibleFrame
-        var w = min(size.width, screen.width * 0.8)
+        // 4K and up opens as large as the desktop allows, centred (like IINA); smaller videos at most 80%.
+        let px = engine.naturalSize
+        let big = max(px.width, px.height) >= 3800 || min(px.width, px.height) >= 2100
+        let cap: CGFloat = big ? 1 : 0.8
+        var w = min(size.width, screen.width * cap)
         var h = w * size.height / size.width
-        if h > screen.height * 0.8 { h = screen.height * 0.8; w = h * size.width / size.height }
+        if h > screen.height * cap { h = screen.height * cap; w = h * size.width / size.height }
         let frame = NSRect(x: 0, y: 0, width: w.rounded(), height: h.rounded())
-        var origin = NSPoint(x: window.frame.midX - frame.width / 2, y: window.frame.midY - frame.height / 2)
+        var origin = big ? NSPoint(x: screen.midX - frame.width / 2, y: screen.midY - frame.height / 2)
+                         : NSPoint(x: window.frame.midX - frame.width / 2, y: window.frame.midY - frame.height / 2)
         origin.x = min(max(origin.x, screen.minX), screen.maxX - frame.width)
         origin.y = min(max(origin.y, screen.minY), screen.maxY - frame.height)
         window.setFrame(NSRect(origin: origin, size: frame.size), display: true, animate: false)
@@ -290,6 +296,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     private func setVideoScale(_ k: Double?, _ label: String) {
         guard let window, let engine, !isFullScreen else { return }
+        undockSidebar(animated: false)
         let px = displaySize(engine.naturalSize)
         guard px.width > 0, px.height > 0, let screen = window.screen ?? NSScreen.main else { return }
         let vf = screen.visibleFrame
@@ -425,16 +432,23 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         guard let window, let engine, !isFullScreen else { return }
         let size = displaySize(engine.naturalSize)
         guard size.width > 0, size.height > 0 else { return }
-        window.aspectRatio = size
+        // Docked sidebar: size the picture part and keep the sidebar's width beside it; the aspect lock waits.
+        let extra = playerView.isSidebarDocked ? SidebarContainer.width : 0
+        if extra > 0 { sidebarDock?.aspect = size } else { window.aspectRatio = size }
         let screen = (window.screen ?? NSScreen.main)!.visibleFrame
         var f = window.frame
-        let w = min(f.height * size.width / size.height, screen.width)
+        var w = min(f.height * size.width / size.height, screen.width - extra)
         let h = w * size.height / size.width
+        w += extra
         f.origin.x += (f.width - w) / 2
         f.origin.y += (f.height - h) / 2
         f.size = NSSize(width: w.rounded(), height: h.rounded())
         f.origin.x = min(max(f.origin.x, screen.minX), screen.maxX - f.width)
         window.animator().setFrame(f, display: true)
+        if extra > 0 {
+            sidebarDock?.after = f
+            sidebarDock?.before = NSRect(x: f.minX, y: f.minY, width: f.width - extra, height: f.height)
+        }
     }
 
     private func closeEngine() {
@@ -512,6 +526,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     /// Trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
     func playerViewMagnify(_ factor: CGFloat, ended: Bool) {
         guard let window, !isFullScreen, engine != nil, let screen = window.screen ?? NSScreen.main else { return }
+        undockSidebar(animated: false)
         let f = window.frame
         let vf = screen.visibleFrame
         var w = f.width * factor
@@ -568,7 +583,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case 125: changeVolume(-settings.volumeStep / 100); return true                      // ↓
         case 49: togglePlay(); return true                                                    // space
         case 53:                                                                              // esc
-            if playerView.isSidebarShown { playerView.setSidebarShown(false); return true }
+            if playerView.isSidebarShown { setSidebar(false); return true }
             if isFullScreen { toggleFullScreen(); return true }
             return false
         default: break
@@ -711,7 +726,6 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         ThumbnailCache.trimToSettings()
     }
 
-    func controlBarShowSettings() { (NSApp.delegate as? AppDelegate)?.showSettings(nil) }
     func controlBarTogglePiP() {
         guard let pip else { return }
         if pip.isPictureInPictureActive { pip.stopPictureInPicture() } else { pip.startPictureInPicture() }
@@ -745,18 +759,62 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     /// Sliders button: toggles the sidebar on its Video tab (switches to it if another tab is showing).
     func controlBarShowVideoAdjust(from view: NSView) {
         let sb = playerView.sidebar.model
-        if playerView.isSidebarShown && sb.tab == .video { playerView.setSidebarShown(false); return }
+        if playerView.isSidebarShown && sb.tab == .video { setSidebar(false); return }
         sb.tab = .video
-        showSidebar()
+        setSidebar(true)
     }
 
-    private func showSidebar() {
-        refreshSidebar()
-        playerView.setSidebarShown(true)
+    @objc func toggleSettingsSidebar(_ sender: Any?) { setSidebar(!playerView.isSidebarShown) }
+    func playerViewCloseSidebar() { setSidebar(false) }
+
+    // A small window would be mostly covered by the sidebar: then the window grows to the right by the sidebar's
+    // width (the picture keeps its size) and shrinks back when it closes.
+    private var sidebarDock: (before: NSRect, after: NSRect, aspect: NSSize)?
+
+    private func setSidebar(_ show: Bool) {
+        guard show != playerView.isSidebarShown, let window, !fullScreenAnimating else { return }
+        if show {
+            refreshSidebar()
+            let w = SidebarContainer.width
+            if !isFullScreen, window.frame.width * 0.4 < w, let vf = (window.screen ?? NSScreen.main)?.visibleFrame {
+                let before = window.frame
+                var after = before
+                after.size.width += w
+                after.origin.x = max(vf.minX, min(after.origin.x, vf.maxX - after.width))
+                sidebarDock = (before, after, window.aspectRatio)
+                window.resizeIncrements = NSSize(width: 1, height: 1)     // drop the aspect lock while docked
+                playerView.dockSidebar(holdingStageWidth: before.width)
+                animate(window, to: after) { [weak self] in self?.playerView.releaseStage() }
+            } else {
+                playerView.setSidebarShown(true)
+            }
+        } else if playerView.isSidebarDocked {
+            undockSidebar(animated: true)
+        } else {
+            playerView.setSidebarShown(false)
+        }
     }
 
-    @objc func toggleSettingsSidebar(_ sender: Any?) {
-        if playerView.isSidebarShown { playerView.setSidebarShown(false) } else { showSidebar() }
+    /// Closes the docked sidebar and gives the window back its width (instantly when `animated` is false,
+    /// e.g. before full screen or a size change).
+    private func undockSidebar(animated: Bool) {
+        guard let window, playerView.isSidebarDocked else { return }
+        let dock = sidebarDock
+        sidebarDock = nil
+        let stageWidth = max(window.frame.width - SidebarContainer.width, window.minSize.width)
+        var target = window.frame
+        target.size.width = stageWidth
+        if let dock, window.frame == dock.after { target = dock.before }      // not moved or resized meanwhile
+        let resized = target.size != dock?.before.size
+        playerView.beginUndock(holdingStageWidth: stageWidth)
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.playerView.finishUndock()
+            if let a = dock?.aspect, a.width > 0 { window.aspectRatio = a }
+            if resized { self.adjustWindowAspect() }
+        }
+        if animated { animate(window, to: target, completion: finish) }
+        else { window.setFrame(target, display: true); finish() }
     }
 
     /// Keeps the sidebar's track lists in step with the engine and the current selections.
@@ -1079,6 +1137,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func toggleFullScreen() {
         guard let window = window as? PlayerWindow, !fullScreenAnimating else { return }
         if let saved = liveFullScreen { exitLiveFullScreen(saved); return }
+        if playerView.isSidebarDocked {          // full screen has room: keep the sidebar open, over the picture
+            undockSidebar(animated: false)
+            playerView.setSidebarShown(true, animated: false)
+        }
         if window.styleMask.contains(.fullScreen) || settings.nativeFullScreen { window.nativeToggleFullScreen(); return }
         if let screen = window.screen ?? NSScreen.main { enterLiveFullScreen(screen) }
     }
@@ -1088,6 +1150,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         liveFullScreen = (window.frame, window.styleMask, window.aspectRatio)
         NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
         window.styleMask = [.borderless, .fullSizeContentView]
+        window.hasShadow = false        // the shadow brings a faint grey outline along the screen edges
         window.resizeIncrements = NSSize(width: 1, height: 1)     // clears the aspect-ratio constraint
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(playerView)
@@ -1103,6 +1166,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         playerView.videoTopInset = 0
         animate(window, to: saved.frame) { [weak self] in
             window.styleMask = saved.style
+            window.hasShadow = true
             // Going borderless for full screen drops the title bar's accessories, and restoring the title bar
             // doesn't bring them back: re-attach the tags.
             if let tags = self?.tagsAccessory, !window.titlebarAccessoryViewControllers.contains(tags) {

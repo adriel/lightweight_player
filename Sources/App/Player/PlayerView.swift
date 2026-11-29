@@ -7,6 +7,7 @@ protocol PlayerViewDelegate: AnyObject {
     func playerViewMouseActivity()
     func playerViewMouseExited()
     func playerViewMagnify(_ factor: CGFloat, ended: Bool)
+    func playerViewCloseSidebar()
 }
 
 /// Root content view: video (engine view), subtitle overlay, placeholder text and the floating control bar.
@@ -20,7 +21,14 @@ final class PlayerView: NSView {
     let sidebar = SidebarContainer()
     private let thumbnail = ThumbnailPreview()
     private var sidebarTrailing: NSLayoutConstraint!
+    private var sidebarDockedLeading: NSLayoutConstraint!
     private(set) var isSidebarShown = false
+    /// Sidebar beside the picture (the window grew to make room) rather than over it.
+    private(set) var isSidebarDocked = false
+    /// The area the picture, controls, subtitles and OSD use: the whole view, or what's left of the docked sidebar.
+    private let stage = NSLayoutGuide()
+    private var stageTrailing: NSLayoutConstraint!
+    private var stageFixedWidth: NSLayoutConstraint!
     private var videoView: NSView?
     private var tracking: NSTrackingArea?
     private var toastTimer: Timer?
@@ -67,7 +75,7 @@ final class PlayerView: NSView {
 
         controlBar.translatesAutoresizingMaskIntoConstraints = false
         addSubview(controlBar)
-        barCenterX = controlBar.centerXAnchor.constraint(equalTo: centerXAnchor)
+        barCenterX = controlBar.centerXAnchor.constraint(equalTo: stage.centerXAnchor)
         barBottom = controlBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.barDefaultBottom)
         controlBar.onDrag = { [weak self] phase, p in self?.dragBar(phase, p) }
         controlBar.onResetPosition = { [weak self] in
@@ -82,7 +90,13 @@ final class PlayerView: NSView {
         sidebar.isHidden = true
         addSubview(sidebar)                         // above the control bar, like IINA
         sidebarTrailing = sidebar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: SidebarContainer.width)
+        sidebarDockedLeading = sidebar.leadingAnchor.constraint(equalTo: stage.trailingAnchor)
+        addLayoutGuide(stage)
+        stageTrailing = stage.trailingAnchor.constraint(equalTo: trailingAnchor)
+        stageFixedWidth = stage.widthAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
+            stage.leadingAnchor.constraint(equalTo: leadingAnchor), stage.topAnchor.constraint(equalTo: topAnchor),
+            stage.bottomAnchor.constraint(equalTo: bottomAnchor), stageTrailing,
             sidebarTrailing,
             sidebar.topAnchor.constraint(equalTo: topAnchor), sidebar.bottomAnchor.constraint(equalTo: bottomAnchor),
             sidebar.widthAnchor.constraint(equalToConstant: SidebarContainer.width).withPriority(NSLayoutConstraint.Priority(490)),
@@ -97,11 +111,11 @@ final class PlayerView: NSView {
             placeholder.centerXAnchor.constraint(equalTo: centerXAnchor),
             placeholder.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            subtitleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            subtitleLabel.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
+            subtitleLabel.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
+            subtitleLabel.widthAnchor.constraint(lessThanOrEqualTo: stage.widthAnchor, multiplier: 0.9),
             subtitleBottom,
 
-            bufferingHUD.centerXAnchor.constraint(equalTo: centerXAnchor),
+            bufferingHUD.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
             bufferingHUD.centerYAnchor.constraint(equalTo: centerYAnchor),
             osd.topAnchor.constraint(equalTo: topAnchor, constant: 40),
             osd.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
@@ -109,7 +123,7 @@ final class PlayerView: NSView {
             barCenterX, barBottom,
             controlBar.heightAnchor.constraint(equalToConstant: ControlBar.preferredHeight),
             controlBar.widthAnchor.constraint(lessThanOrEqualToConstant: ControlBar.preferredWidth),
-            controlBar.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -24),
+            controlBar.widthAnchor.constraint(lessThanOrEqualTo: stage.widthAnchor, constant: -24),
             controlBar.widthAnchor.constraint(equalToConstant: ControlBar.preferredWidth).withPriority(NSLayoutConstraint.Priority(490)), // below windowSizeStayPut so the bar never resizes the window
         ])
     }
@@ -154,7 +168,7 @@ final class PlayerView: NSView {
             CATransaction.begin(); CATransaction.setDisableActions(true)
             if centerGuide.superlayer == nil, let barLayer = controlBar.layer { layer?.insertSublayer(centerGuide, below: barLayer) }
             centerGuide.isHidden = !nowSnapped
-            centerGuide.frame = CGRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height)
+            centerGuide.frame = CGRect(x: stage.frame.midX - 0.5, y: 0, width: 1, height: bounds.height)
             CATransaction.commit()
             placeBar(x: x, bottom: bottom)
         default:
@@ -162,7 +176,7 @@ final class PlayerView: NSView {
             dragStart = nil
             centerGuide.isHidden = true
             // Remember as fractions so the bar keeps its place when the window resizes or goes full screen.
-            Settings.shared.controlBarX = bounds.width > 0 ? Double(barCenterX.constant / bounds.width) : .nan
+            Settings.shared.controlBarX = stage.frame.width > 0 ? Double(barCenterX.constant / stage.frame.width) : .nan
             Settings.shared.controlBarY = bounds.height > 0 ? Double(-barBottom.constant / bounds.height) : .nan
         }
     }
@@ -172,7 +186,7 @@ final class PlayerView: NSView {
         let w = controlBar.frame.width > 0 ? controlBar.frame.width : ControlBar.preferredWidth
         let h = ControlBar.preferredHeight
         let margin: CGFloat = 8, top: CGFloat = 34
-        let maxX = max(0, bounds.width / 2 - w / 2 - margin)
+        let maxX = max(0, stage.frame.width / 2 - w / 2 - margin)
         barCenterX.constant = min(max(x, -maxX), maxX)
         barBottom.constant = -min(max(bottom, margin), max(margin, bounds.height - h - top))
     }
@@ -180,7 +194,7 @@ final class PlayerView: NSView {
     private func applySavedBarPosition() {
         guard dragStart == nil else { return }
         let fx = Settings.shared.controlBarX, fy = Settings.shared.controlBarY
-        placeBar(x: fx.isNaN ? 0 : CGFloat(fx) * bounds.width, bottom: fy.isNaN ? Self.barDefaultBottom : CGFloat(fy) * bounds.height)
+        placeBar(x: fx.isNaN ? 0 : CGFloat(fx) * stage.frame.width, bottom: fy.isNaN ? Self.barDefaultBottom : CGFloat(fy) * bounds.height)
     }
 
     /// Black strip kept above the picture (full screen below the camera housing).
@@ -188,7 +202,7 @@ final class PlayerView: NSView {
 
     override func layout() {
         super.layout()
-        videoView?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - videoTopInset))
+        videoView?.frame = NSRect(x: 0, y: 0, width: stage.frame.width, height: max(0, bounds.height - videoTopInset))
         applySavedBarPosition()
         layoutSubtitleFont()
         layoutBitmaps()
@@ -208,7 +222,8 @@ final class PlayerView: NSView {
         bitmapLayer.frame = bounds
         let subs = bitmapLayer.sublayers ?? []
         guard !shownBitmaps.isEmpty, bitmapVideoSize.width > 0, bitmapVideoSize.height > 0 else { subs.forEach { $0.removeFromSuperlayer() }; return }
-        let video = VideoGeometry.frameRect(bounds: bounds, videoSize: bitmapVideoSize, crop: crop)
+        let area = stage.frame
+        let video = VideoGeometry.frameRect(bounds: area, videoSize: bitmapVideoSize, crop: crop)
         for (i, b) in shownBitmaps.enumerated() {
             let l = i < subs.count ? subs[i] : { let n = CALayer(); n.contentsGravity = .resize; bitmapLayer.addSublayer(n); return n }()
             l.contents = b.image
@@ -218,7 +233,7 @@ final class PlayerView: NSView {
             if f.minY < 8 { f.origin.y = 8 }
             if f.maxY > bounds.height - 8 { f.origin.y = bounds.height - 8 - f.height }
             if f.minX < 0 { f.origin.x = 0 }
-            if f.maxX > bounds.width { f.origin.x = bounds.width - f.width }
+            if f.maxX > area.maxX { f.origin.x = area.maxX - f.width }
             l.frame = f
         }
         for l in subs.dropFirst(shownBitmaps.count) { l.removeFromSuperlayer() }
@@ -258,11 +273,11 @@ final class PlayerView: NSView {
         var w = thumbnailPoints, h = thumbnailPoints * aspect
         if h > w { h = thumbnailPoints; w = thumbnailPoints / aspect }
         // Don't let it outgrow a small window.
-        let fit = min(1, (bounds.width - 16) / max(w, 1), (bounds.height * 0.6) / max(h, 1))
+        let fit = min(1, (stage.frame.width - 16) / max(w, 1), (bounds.height * 0.6) / max(h, 1))
         w = (w * fit).rounded(); h = (h * fit).rounded()
         let anchor = convert(controlBar.seekPoint(at: fraction), from: controlBar)
         let bar = controlBar.frame
-        let x = min(max(anchor.x - w / 2, 8), bounds.width - w - 8)
+        let x = min(max(anchor.x - w / 2, 8), stage.frame.width - w - 8)
         var y = bar.maxY + 8
         if y + h > bounds.height - videoTopInset - 4 { y = bar.minY - 8 - h }    // bar dragged to the top: show below it
         thumbnail.frame = NSRect(x: x, y: max(4, y), width: w, height: h)
@@ -293,7 +308,7 @@ final class PlayerView: NSView {
 
     /// Slides the sidebar in from the right edge (or out).
     func setSidebarShown(_ show: Bool, animated: Bool = true) {
-        guard show != isSidebarShown else { return }
+        guard show != isSidebarShown, !isSidebarDocked else { return }
         isSidebarShown = show
         if show { sidebar.isHidden = false; layoutSubtreeIfNeeded() }
         let w = max(sidebar.frame.width, SidebarContainer.width)
@@ -307,6 +322,50 @@ final class PlayerView: NSView {
             guard let self, !self.isSidebarShown else { return }
             self.sidebar.isHidden = true
         })
+    }
+
+    // Docked sidebar: the window grows/shrinks by the sidebar's width while the picture holds its width, so the
+    // sidebar is revealed from (or tucked behind) the window's right edge.
+
+    /// Puts the sidebar beside the picture, holding the picture at `stageWidth` until `releaseStage()`.
+    func dockSidebar(holdingStageWidth stageWidth: CGFloat) {
+        isSidebarShown = true; isSidebarDocked = true
+        sidebar.isHidden = false
+        sidebarTrailing.isActive = false
+        sidebarDockedLeading.isActive = true
+        holdStage(stageWidth)
+    }
+
+    /// Starts tucking the docked sidebar away; call `finishUndock()` once the window has shrunk.
+    func beginUndock(holdingStageWidth stageWidth: CGFloat) {
+        isSidebarShown = false
+        holdStage(stageWidth)
+    }
+
+    func finishUndock() {
+        guard isSidebarDocked else { return }
+        isSidebarDocked = false
+        sidebar.isHidden = true
+        sidebarDockedLeading.isActive = false
+        sidebarTrailing.constant = SidebarContainer.width
+        sidebarTrailing.isActive = true
+        releaseStage()
+    }
+
+    /// The picture fills whatever the sidebar leaves (follows window resizes again).
+    func releaseStage() {
+        stageFixedWidth.isActive = false
+        stageTrailing.constant = isSidebarDocked ? -SidebarContainer.width : 0
+        stageTrailing.isActive = true
+        needsLayout = true
+    }
+
+    private func holdStage(_ width: CGFloat) {
+        stageTrailing.isActive = false
+        stageFixedWidth.constant = width
+        stageFixedWidth.isActive = true
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
     func flash(_ message: String) {
@@ -350,7 +409,7 @@ final class PlayerView: NSView {
     override func magnify(with e: NSEvent) { delegate?.playerViewMagnify(1 + e.magnification, ended: e.phase == .ended || e.phase == .cancelled) }
     override func mouseDown(with e: NSEvent) {
         // A click on the video closes the sidebar (and does nothing else).
-        if isSidebarShown { setSidebarShown(false); return }
+        if isSidebarShown { delegate?.playerViewCloseSidebar(); return }
         if e.clickCount == 2 { delegate?.playerViewDoubleClicked() }
         else { window?.performDrag(with: e) }
     }
