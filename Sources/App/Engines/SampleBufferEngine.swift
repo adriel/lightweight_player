@@ -17,6 +17,15 @@ final class SampleBufferEngine: PlayerEngine {
     private let audioRenderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let queue = DispatchQueue(label: "engine.c.feed", qos: .userInitiated)
+    // Samples go in through receivers (one per renderer, from the synchronizer it's attached to). Each renderer is
+    // fed by its own detached Task: it asks the feed queue for one sample at a time and suspends in enqueue(_:)
+    // until the renderer wants more, so decoding stays pull-driven and nothing piles up in RAM.
+    private let audioReceiver: AVSampleBufferAudioRenderer.Receiver
+    private var videoReceiver: AVSampleBufferVideoRenderer.Receiver?    // set on main in open(), before feeding
+    private var videoTask: Task<Void, Never>?, audioTask: Task<Void, Never>?   // feed queue
+    /// Feed queue: the audio task while it waits out audioMayWait (see wakeAudio).
+    private var audioWake: CheckedContinuation<Void, Never>?
+    private var videoFailed = false                                      // main
 
     private var demuxer: FFDemuxer?
     // Packets demuxed for one renderer while feeding the other. Bounded by the renderers' own lead.
@@ -41,7 +50,9 @@ final class SampleBufferEngine: PlayerEngine {
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         view = LayerHostView(hosted: displayLayer)
         // The video layer joins the synchronizer in open(), or gets its own clock when display sync applies.
-        synchronizer.addRenderer(audioRenderer)
+        audioReceiver = synchronizer.sampleBufferReceiver(adding: audioRenderer)
+        // The video clock (display sync) is set explicitly from the audio clock; it must never wait for data.
+        videoSync.delaysRateChangeUntilHasSufficientMediaData = false
         // Display sync may run the clock at ×1.001; plain resampling is cheapest and inaudible at that ratio.
         audioRenderer.audioTimePitchAlgorithm = .varispeed
     }
@@ -74,7 +85,7 @@ final class SampleBufferEngine: PlayerEngine {
             if log { DispatchQueue.main.async { guard let self else { return }; let pb = self.videoRenderer.displayedPixelBuffer()
                 let tf = pb.flatMap { CVBufferCopyAttachment($0, kCVImageBufferTransferFunctionKey, nil) as? String } ?? "-"
                 if let a = self.audioSourceHTTP { let st = a.stats; NSLog("audio src: ahead %lld KB, downloading %d, %.0f KB/s, stalled %d, cached %lld/%lld KB", st.aheadBytes / 1024, st.downloading ? 1 : 0, st.bytesPerSecond / 1024, a.isStalled ? 1 : 0, st.cachedBytes / 1024, st.length / 1024) }
-                NSLog("clock: rate %.3f timebase %.3f wantsPlay %d buffering %d audio status %d err %@ sufficient %d decoupled %d videoSufficient %d delays %d video status %d err %@", self.synchronizer.rate, CMTimebaseGetRate(self.synchronizer.timebase), self.wantsPlay ? 1 : 0, self.buffering == nil ? 0 : 1, self.audioRenderer.status.rawValue, self.audioRenderer.error.map { "\($0)" } ?? "-", self.audioRenderer.hasSufficientMediaDataForReliablePlaybackStart ? 1 : 0, self.decoupled ? 1 : 0, self.videoRenderer.hasSufficientMediaDataForReliablePlaybackStart ? 1 : 0, self.synchronizer.delaysRateChangeUntilHasSufficientMediaData ? 1 : 0, self.videoRenderer.status.rawValue, self.videoRenderer.error.map { "\($0)" } ?? "-")
+                NSLog("clock: rate %.3f timebase %.3f video clock %.3f wantsPlay %d buffering %d decoupled %d delays %d", self.synchronizer.rate, CMTimebaseGetRate(self.synchronizer.timebase), CMTimebaseGetRate(self.videoSync.timebase), self.wantsPlay ? 1 : 0, self.buffering == nil ? 0 : 1, self.decoupled ? 1 : 0, self.synchronizer.delaysRateChangeUntilHasSufficientMediaData ? 1 : 0)
                 NSLog("metrics: %@ · lead %.2f s · audio lead %.2f s · frame %@ %@", str, self.lastVideoPTS - self.currentTime, self.lastAudioPTS - self.currentTime, pb.map { CVPixelBufferGetPixelFormatType($0).fourCCString } ?? "-", tf) } }
         }
     }
@@ -189,11 +200,11 @@ final class SampleBufferEngine: PlayerEngine {
                 DispatchQueue.main.async {
                     self.warnings = w; self.notices = n
                     if decouple {
-                        self.displayLayer.controlTimebase = self.videoTimebase
+                        self.videoReceiver = self.videoSync.sampleBufferReceiver(adding: self.videoRenderer)
                         self.decoupled = true
                         self.startDisplaySync(fps: fr?.fps ?? 0, base: fr?.base ?? 0)
                     } else {
-                        self.synchronizer.addRenderer(self.displayLayer)
+                        self.videoReceiver = self.synchronizer.sampleBufferReceiver(adding: self.videoRenderer)
                     }
                     self.onEvent?(.ready)
                     self.startBufferMonitor()
@@ -206,10 +217,7 @@ final class SampleBufferEngine: PlayerEngine {
                     DispatchQueue.main.async { self.onEvent?(.failed("No playable streams")) }
                     return
                 }
-                observers.append(NotificationCenter.default.addObserver(forName: AVSampleBufferVideoRenderer.didFailToDecodeNotification, object: videoRenderer, queue: .main) { n in
-                    let err = n.userInfo?[AVSampleBufferVideoRenderer.didFailToDecodeNotificationErrorKey]
-                    self.onEvent?(.failed("video decode failed: \(String(describing: err))"))
-                })
+                // Decode failures come back from the receiver's enqueue (see startVideoTask).
             } catch {
                 DispatchQueue.main.async { self.onEvent?(.failed("\(error)")) }
             }
@@ -233,11 +241,9 @@ final class SampleBufferEngine: PlayerEngine {
     private var playRate: Float = 1
     /// Decoupled mode: the video layer runs on its own timebase at exactly 1× host time, slaved to the audio
     /// clock as V = C/s + avOffset (AVSampleBufferDisplayLayer judders 2-2-2-4 on a timebase rate ≠ 1).
-    private let videoTimebase: CMTimebase = {
-        var tb: CMTimebase?
-        CMTimebaseCreateWithSourceClock(allocator: nil, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
-        return tb!
-    }()
+    /// That clock is a second synchronizer with only the video renderer on it (so it runs on host time): receivers
+    /// exist only for renderers attached to a synchronizer.
+    private let videoSync = AVSampleBufferRenderSynchronizer()
     private var decoupled = false
     private let clockLock = NSLock()
     private var avOffset = 0.0
@@ -245,10 +251,10 @@ final class SampleBufferEngine: PlayerEngine {
     private func startDisplaySync(fps: Double, base: Double) {
         let hostClock = CMClockGetHostTimeClock()
         let ds = DisplaySync(view: view, fps: fps, base: base, scale: timeScale, measure: { [weak self] host in
-            guard let self, CMTimebaseGetRate(self.synchronizer.timebase) != 0, CMTimebaseGetRate(self.videoTimebase) != 0 else { return nil }
+            guard let self, CMTimebaseGetRate(self.synchronizer.timebase) != 0, CMTimebaseGetRate(self.videoSync.timebase) != 0 else { return nil }
             let h = CMTime(seconds: host, preferredTimescale: 1_000_000_000)
             let c = CMSyncConvertTime(h, from: hostClock, to: self.synchronizer.timebase)
-            let v = CMSyncConvertTime(h, from: hostClock, to: self.videoTimebase)
+            let v = CMSyncConvertTime(h, from: hostClock, to: self.videoSync.timebase)
             guard c.isValid, v.isValid else { return nil }
             return (c.seconds, v.seconds)
         }, setOffset: { [weak self] d in
@@ -280,10 +286,9 @@ final class SampleBufferEngine: PlayerEngine {
         guard c.isValid else { return }
         let v = CMTime(seconds: c.seconds / timeScale + avOffset, preferredTimescale: 1_000_000_000)
         if CMTimebaseGetRate(synchronizer.timebase) == 0 {
-            CMTimebaseSetRate(videoTimebase, rate: 0)
-            CMTimebaseSetTime(videoTimebase, time: v)
+            videoSync.setRate(0, time: v)
         } else {
-            CMTimebaseSetRateAndAnchorTime(videoTimebase, rate: 1, anchorTime: v, immediateSourceTime: host)
+            videoSync.setRate(1, time: v, atHostTime: host)
         }
     }
 
@@ -321,6 +326,8 @@ final class SampleBufferEngine: PlayerEngine {
 
     private final class HDRFade {
         let view: NSView, layer: AVSampleBufferDisplayLayer
+        /// The overlay is attached to the same synchronizer as the video (so it follows the same clock).
+        let sync: AVSampleBufferRenderSynchronizer, receiver: AVSampleBufferVideoRenderer.Receiver
         let oldSDR: Bool, newSDR: Bool
         let started = Date()
         var firstPTS: Double?                  // main: first frame the overlay got
@@ -328,8 +335,17 @@ final class SampleBufferEngine: PlayerEngine {
         var switchRequested = false            // main
         var switchPTS: Double?                 // main: first frame the video got in the new look
         var fading = false                     // main
-        init(view: NSView, layer: AVSampleBufferDisplayLayer, oldSDR: Bool, newSDR: Bool) {
-            self.view = view; self.layer = layer; self.oldSDR = oldSDR; self.newSDR = newSDR
+        init(view: NSView, layer: AVSampleBufferDisplayLayer, sync: AVSampleBufferRenderSynchronizer, oldSDR: Bool, newSDR: Bool) {
+            self.view = view; self.layer = layer; self.sync = sync; self.oldSDR = oldSDR; self.newSDR = newSDR
+            receiver = sync.sampleBufferReceiver(adding: layer.sampleBufferRenderer)
+        }
+        /// Feed queue / main: empty the overlay and take it off the clock.
+        func detach() {
+            let r = receiver, sync = sync
+            Task.detached {
+                await r.flush(removingDisplayedImage: true)
+                _ = await sync.removeReceiver(r, at: sync.currentTime())
+            }
         }
     }
 
@@ -356,9 +372,10 @@ final class SampleBufferEngine: PlayerEngine {
             // Paused: the overlay holds the frame on screen; the video underneath re-shows it in the new look,
             // then the overlay fades out.
             guard let pb = videoRenderer.displayedPixelBuffer(), let still = Self.stillSample(pb) else {
-                f.view.removeFromSuperview(); queue.async { [self] in sdrOut = newSDR }; reshowCurrentFrame(); return
+                f.view.removeFromSuperview(); f.detach(); queue.async { [self] in sdrOut = newSDR }; reshowCurrentFrame(); return
             }
-            f.layer.sampleBufferRenderer.enqueue(still)
+            let res = f.receiver.enqueueImmediately(CMReadySampleBuffer(unsafeBuffer: still))
+            if Self.fadeDebug { NSLog("fade: still frame → overlay: %@", "\(res)"); DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSLog("fade: overlay shows a frame: %d", f.layer.sampleBufferRenderer.displayedPixelBuffer() != nil ? 1 : 0) } }
             queue.async { [self] in sdrOut = newSDR }
             let gen = reshowCurrentFrame()
             fadeMain = f
@@ -383,12 +400,6 @@ final class SampleBufferEngine: PlayerEngine {
         let l = AVSampleBufferDisplayLayer()
         l.videoGravity = displayLayer.videoGravity
         l.filters = displayLayer.filters
-        var tb: CMTimebase?
-        CMTimebaseCreateWithSourceTimebase(allocator: nil, sourceTimebase: decoupled ? videoTimebase : synchronizer.timebase, timebaseOut: &tb)
-        guard let tb else { return nil }
-        CMTimebaseSetTime(tb, time: CMTimebaseGetTime(decoupled ? videoTimebase : synchronizer.timebase))
-        CMTimebaseSetRate(tb, rate: 1)
-        l.controlTimebase = tb
         let v = PassThroughView(frame: host.bounds)
         v.wantsLayer = true
         v.autoresizingMask = [.width, .height]
@@ -397,7 +408,7 @@ final class SampleBufferEngine: PlayerEngine {
         v.layer?.addSublayer(l)
         CATransaction.commit()
         host.addSubview(v)
-        return HDRFade(view: v, layer: l, oldSDR: oldSDR, newSDR: newSDR)
+        return HDRFade(view: v, layer: l, sync: decoupled ? videoSync : synchronizer, oldSDR: oldSDR, newSDR: newSDR)
     }
 
     private static func stillSample(_ pb: CVPixelBuffer) -> CMSampleBuffer? {
@@ -452,7 +463,7 @@ final class SampleBufferEngine: PlayerEngine {
         queue.async { [self] in
             if fade === f { fade = nil }
             sdrOut = f.newSDR
-            f.layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            f.detach()
         }
     }
 
@@ -463,7 +474,7 @@ final class SampleBufferEngine: PlayerEngine {
         let hw = demuxer?.hwVideo
         func look(_ sdr: Bool) -> CMSampleBuffer? { sdr ? hw?.sdrCopy(sb) : Self.copy(sb) }
         if let f = fade, let old = look(f.oldSDR) {
-            f.layer.sampleBufferRenderer.enqueue(decoupled && timeScale != 1 ? scaledForVideoClock(old) : old)
+            _ = f.receiver.enqueueImmediately(CMReadySampleBuffer(unsafeBuffer: decoupled && timeScale != 1 ? scaledForVideoClock(old) : old))
             let switched = sdrOut == f.newSDR && f.oldSDR != f.newSDR
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.fadeMain === f else { return }
@@ -525,7 +536,7 @@ final class SampleBufferEngine: PlayerEngine {
                 synchronizer.setRate(playRate, time: synchronizer.currentTime())
                 // Audio reading may have paused at its lead limit while the clock was held; restart it, since only
                 // video feeding would otherwise wake it (and video waits for the clock).
-                queue.async { [self] in if audioThrottled { audioThrottled = false; requestAudio(generation) } }
+                queue.async { [self] in if audioThrottled { wakeAudio() } }
             }
             buffering = nil
         } else {
@@ -643,8 +654,7 @@ final class SampleBufferEngine: PlayerEngine {
             generation = gen
             let playing = wantsPlay
             synchronizer.setRate(0, time: CMTime(seconds: target, preferredTimescale: 90000))
-            videoRenderer.flush()
-            audioRenderer.flush()
+            stopFeeding()
             freePending()
             eof = false
             demuxer.seek(to: target, forward: forward && !accurate)
@@ -678,11 +688,10 @@ final class SampleBufferEngine: PlayerEngine {
         source?.close()
         audioSourceHTTP?.close()
         queue.sync {
-            videoRenderer.stopRequestingMediaData()
-            audioRenderer.stopRequestingMediaData()
+            generation += 1                     // anything still queued for the feed tasks ends them
+            stopFeeding()
             synchronizer.rate = 0
-            videoRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-            audioRenderer.flush()
+            if let r = videoReceiver { Task.detached { await r.flush(removingDisplayedImage: true) } }
             freePending()
             demuxer = nil
             audioDemuxer = nil
@@ -716,46 +725,148 @@ final class SampleBufferEngine: PlayerEngine {
     /// would otherwise pull ~2.5 s ahead and force a matching stash of (large) video packets.
     private static let audioLeadOverVideo = 0.25
 
+    /// What a feed task does next: enqueue this sample (and stop after it if `last`), try again shortly (input not
+    /// there yet), wait for wakeAudio (audio only), or stop (end of stream, seek, scrub hold, close).
+    private enum Feed { case sample(CMSampleBuffer, last: Bool), retry(after: Double), wait, end }
+
+    /// Feed queue. Starts a task per renderer for the current generation. Each one first waits for the previous
+    /// generation's task to finish and flushes once more, so a sample that task had already demuxed can't land
+    /// after the seek's flush.
     private func startFeeding() {
         let gen = generation
         audioThrottled = false
-        if demuxer?.videoIndex ?? -1 >= 0 {
-            videoRenderer.requestMediaDataWhenReady(on: queue) { [weak self] in self?.feedVideo(gen) }
-        }
-        if (audioDemuxer ?? demuxer)?.audioIndex ?? -1 >= 0 { requestAudio(gen) }
+        if hasVideo, let r = videoReceiver { startVideoTask(r, gen) }
+        if (audioDemuxer ?? demuxer)?.audioIndex ?? -1 >= 0 { startAudioTask(gen) }
     }
 
-    private func requestAudio(_ gen: Int) {
-        audioRenderer.requestMediaDataWhenReady(on: queue) { [weak self] in self?.feedAudio(gen) }
+    /// Feed queue: ends both tasks (a pending enqueue returns at the flush) and empties the renderers.
+    private func stopFeeding() {
+        videoTask?.cancel(); audioTask?.cancel()
+        wakeAudio()
+        videoReceiver?.flush()
+        audioReceiver.flush()
+    }
+
+    /// Runs `body` on the feed queue (where all demux/decode state lives) and returns its result.
+    private static func onQueue<T>(_ q: DispatchQueue, _ body: @escaping () -> T) async -> T {
+        await withCheckedContinuation { c in q.async { c.resume(returning: body()) } }
+    }
+    private static func onQueue(_ q: DispatchQueue, _ body: @escaping () -> Void) { q.async(execute: body) }
+
+    private func startVideoTask(_ r: AVSampleBufferVideoRenderer.Receiver, _ gen: Int) {
+        let prev = videoTask, q = queue
+        videoTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let prev { await prev.value; r.flush() }
+            while !Task.isCancelled {
+                let feed = await Self.onQueue(q) { self?.produceVideo(gen) ?? .end }
+                switch feed {
+                case .end, .wait: return
+                case .retry(let t): try? await Task.sleep(for: .seconds(t))
+                case .sample(let sb, let last):
+                    let result: AVSampleBufferVideoRenderer.Receiver.EnqueueResult
+                    do { result = try await r.enqueue(CMReadySampleBuffer(unsafeBuffer: sb)) } catch { return }   // cancelled
+                    switch result {
+                    case .enqueued, .cancelledDueToFlush: break
+                    case .enqueuedWithDecodeFailures(let errors): self?.reportVideoFailure(errors.first)
+                    case .cancelledDueToFlushRequiredToResume(let e), .cancelledDueToError(let e): self?.reportVideoFailure(e); return
+                    @unknown default: break
+                    }
+                    if last { return }
+                }
+            }
+        }
+    }
+
+    private func reportVideoFailure(_ error: (any Error)?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.videoFailed else { return }
+            self.videoFailed = true
+            self.onEvent?(.failed("video decode failed: \(String(describing: error))"))
+        }
+    }
+
+    private func startAudioTask(_ gen: Int) {
+        let prev = audioTask, q = queue, r = audioReceiver
+        audioTask = Task.detached(priority: .userInitiated) { [weak self] in
+            if let prev { await prev.value; r.flush() }
+            while !Task.isCancelled {
+                let feed = await Self.onQueue(q) { self?.produceAudio(gen) ?? .end }
+                switch feed {
+                case .end: return
+                case .retry(let t): try? await Task.sleep(for: .seconds(t))
+                case .wait:
+                    // Parked on the feed queue until video catches up (resumeAudioIfThrottled) or the task is stopped.
+                    let _: Void = await withCheckedContinuation { c in
+                        Self.onQueue(q) { if let self { self.parkAudio(c, gen) } else { c.resume() } }
+                    }
+                case .sample(let sb, _):
+                    let result: AVSampleBufferAudioRenderer.Receiver.EnqueueResult
+                    do { result = try await r.enqueue(CMReadySampleBuffer(unsafeBuffer: sb)) } catch { return }
+                    switch result {
+                    case .enqueued, .cancelledDueToFlush: break
+                    case .enqueuedWithSuggestedFlush(let reasons): NSLog("audio renderer suggests a flush: %@", "\(reasons)")
+                    case .cancelledDueToError(let e): NSLog("audio renderer failed: %@", "\(e)"); return
+                    @unknown default: break
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feed queue: parks the audio task until wakeAudio (unless it was already woken, or the generation moved on).
+    private func parkAudio(_ c: CheckedContinuation<Void, Never>, _ gen: Int) {
+        if audioThrottled, gen == generation, audioWake == nil { audioWake = c } else { c.resume() }
+    }
+
+    /// Feed queue: lets a parked audio task go on.
+    private func wakeAudio() {
+        audioThrottled = false
+        audioWake?.resume()
+        audioWake = nil
     }
 
     private var hasVideo: Bool { (demuxer?.videoIndex ?? -1) >= 0 }
 
-    private func feedVideo(_ gen: Int) {
-        guard gen == generation else { return }
-        while videoRenderer.isReadyForMoreMediaData {
-            guard let sb = nextVideo() else {
-                if eof { videoRenderer.stopRequestingMediaData(); resumeAudioIfThrottled(gen); checkEnded(gen) }
-                else if !videoRenderer.isReadyForMoreMediaData { return }
-                return
-            }
-            let pts = sb.presentationTimeStamp.seconds
-            // Kept until the next seek: reordered B-frames after the target can still precede it.
-            let hide = seekTarget.map { pts + 0.001 < $0 } ?? false
-            if hide { sb.setAttachment(kCMSampleAttachmentKey_DoNotDisplay, true) }
-            lastVideoPTS = max(lastVideoPTS, pts)
-            if Self.videoDebug { debugVideo(sb) }
-            let shown = present(sb, pts: pts, hidden: hide)
-            videoRenderer.enqueue(decoupled && timeScale != 1 ? scaledForVideoClock(shown) : shown)
-            if !firstFrameSignaled && !hide {
-                firstFrameSignaled = true
-                DispatchQueue.main.async { self.seekShown(gen); self.stillFadeShown(gen) }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.onEvent?(.firstFrame) }
-                DispatchQueue.main.async { self.hasShownFirstFrame = true }
-                if scrubHold { videoRenderer.stopRequestingMediaData(); return }
-            }
-            resumeAudioIfThrottled(gen)
+    /// Feed queue: content PTS of the shown frames handed to the video renderer that aren't due yet.
+    private var queuedVideoPTS: [Double] = []
+    /// The old isReadyForMoreMediaData let the renderer hold up to 5 frames ahead of the clock (measured: 0.16 s at
+    /// 30 fps, 0.20 s at 23.976). The receiver's enqueue(_:) waits *after* we've decoded the frame and then queues a
+    /// frame deeper, i.e. up to two more decoded frames (≈ 2 × 15–25 MB at 4K HDR), so we keep the old limit
+    /// ourselves and decode the next frame only when the renderer has room for it.
+    private static let maxQueuedVideoFrames = 5
+
+    /// Feed queue: the next video sample for generation `gen`, ready to enqueue.
+    private func produceVideo(_ gen: Int) -> Feed {
+        guard gen == generation else { return .end }
+        let now = synchronizer.currentTime().seconds
+        queuedVideoPTS.removeAll { $0 <= now }
+        if queuedVideoPTS.count >= Self.maxQueuedVideoFrames, let first = queuedVideoPTS.min() {
+            // Come back when the next queued frame is due (paused: poll, the clock may restart any time).
+            let rate = Double(synchronizer.rate)
+            return .retry(after: rate > 0 ? min(max((first - now) / rate, 0.002), 0.05) : 0.025)
         }
+        guard let sb = nextVideo() else {
+            if eof { resumeAudioIfThrottled(gen); checkEnded(gen); return .end }
+            return .retry(after: 0.01)
+        }
+        let pts = sb.presentationTimeStamp.seconds
+        // Kept until the next seek: reordered B-frames after the target can still precede it.
+        let hide = seekTarget.map { pts + 0.001 < $0 } ?? false
+        if hide { sb.setAttachment(kCMSampleAttachmentKey_DoNotDisplay, true) }
+        lastVideoPTS = max(lastVideoPTS, pts)
+        if !hide, pts.isFinite { queuedVideoPTS.append(pts) }
+        if Self.videoDebug { debugVideo(sb) }
+        let shown = present(sb, pts: pts, hidden: hide)
+        let out = decoupled && timeScale != 1 ? scaledForVideoClock(shown) : shown
+        if !firstFrameSignaled && !hide {
+            firstFrameSignaled = true
+            DispatchQueue.main.async { self.seekShown(gen); self.stillFadeShown(gen) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.onEvent?(.firstFrame) }
+            DispatchQueue.main.async { self.hasShownFirstFrame = true }
+            if scrubHold { return .sample(out, last: true) }
+        }
+        resumeAudioIfThrottled(gen)
+        return .sample(out, last: false)
     }
 
     /// Sample-accurate audio clock. Container timestamps are rounded (Matroska: 1 ms), so consecutive
@@ -839,23 +950,15 @@ final class SampleBufferEngine: PlayerEngine {
 
     private func resumeAudioIfThrottled(_ gen: Int) {
         guard audioThrottled, !audioMayWait else { return }
-        audioThrottled = false
-        requestAudio(gen)
+        wakeAudio()
     }
 
-    private func feedAudio(_ gen: Int) {
-        guard gen == generation else { return }
-        if scrubHold { audioRenderer.stopRequestingMediaData(); return }
-        while audioRenderer.isReadyForMoreMediaData {
-            if audioMayWait {
-                audioThrottled = true
-                audioRenderer.stopRequestingMediaData()
-                return
-            }
-            guard let sb = nextAudio() else {
-                if eof || audioEOF { audioRenderer.stopRequestingMediaData() }
-                return
-            }
+    /// Feed queue: the next audio sample for generation `gen`, ready to enqueue.
+    private func produceAudio(_ gen: Int) -> Feed {
+        guard gen == generation, !scrubHold else { return .end }
+        while true {
+            if audioMayWait { audioThrottled = true; return .wait }
+            guard let sb = nextAudio() else { return eof || audioEOF ? .end : .retry(after: 0.01) }
             let pts = sb.presentationTimeStamp.seconds
             if let t = audioCutoff {
                 if pts + sb.duration.seconds.finiteOrZero < t { continue }
@@ -864,9 +967,9 @@ final class SampleBufferEngine: PlayerEngine {
             let timed = continuousAudio(sb)
             lastAudioPTS = timed.presentationTimeStamp.seconds
             dbgAudioCount += 1
-            if dbgAudioCount % 100 == 1, ProcessInfo.processInfo.environment["LP_OPEN_DEBUG"] != nil { NSLog("audio feed #%d pts %.2f (raw %.2f) clock %.2f ready %d", dbgAudioCount, lastAudioPTS, pts, synchronizer.currentTime().seconds, audioRenderer.isReadyForMoreMediaData ? 1 : 0) }
+            if dbgAudioCount % 100 == 1, ProcessInfo.processInfo.environment["LP_OPEN_DEBUG"] != nil { NSLog("audio feed #%d pts %.2f (raw %.2f) clock %.2f", dbgAudioCount, lastAudioPTS, pts, synchronizer.currentTime().seconds) }
             if Self.audioDebug { debugAudio(timed) }
-            audioRenderer.enqueue(timed)
+            return .sample(timed, last: false)
         }
     }
 
@@ -939,6 +1042,7 @@ final class SampleBufferEngine: PlayerEngine {
         audioNext = nil
         videoDrained = false; audioDrained = false
         lastVideoPTS = 0; lastAudioPTS = 0
+        queuedVideoPTS.removeAll()
     }
 
     /// The demuxer hits EOF seconds before playback gets there (read-ahead), so keep checking until the clock
