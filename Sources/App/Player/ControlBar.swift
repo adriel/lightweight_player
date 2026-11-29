@@ -1,6 +1,6 @@
 import AppKit
 
-protocol ControlBarDelegate: AnyObject {
+@MainActor protocol ControlBarDelegate: AnyObject {
     func controlBarTogglePlay()
     func controlBarSkip(_ seconds: Double)
     func controlBarSeek(fraction: Double, final: Bool)
@@ -9,7 +9,6 @@ protocol ControlBarDelegate: AnyObject {
     func controlBarShowSubtitleMenu(from: NSView)
     func controlBarShowVideoAdjust(from: NSView)
     func controlBarTogglePiP()
-    func controlBarShowSettings()
     func controlBarTimeString(at fraction: Double) -> String
     /// Pointer over the seek bar at `fraction` (nil: left it) — drives the thumbnail preview.
     func controlBarHover(fraction: Double?)
@@ -71,8 +70,7 @@ final class ControlBar: NSView {
         subButton = HUDButton(symbol: "captions.bubble", size: 13, target: self, action: #selector(subs(_:)))
         adjustButton = HUDButton(symbol: "slider.horizontal.3", size: 12, target: self, action: #selector(adjust(_:)))
         pipButton = HUDButton(symbol: "pip.enter", size: 13, target: self, action: #selector(pip))
-        let gear = HUDButton(symbol: "gearshape", size: 14, target: self, action: #selector(settings))
-        subButton.toolTip = "Subtitles"; adjustButton.toolTip = "Video, audio & subtitle settings"; pipButton.toolTip = "Picture in Picture"; gear.toolTip = "Settings"
+        subButton.toolTip = "Subtitles"; adjustButton.toolTip = "Video, audio & subtitle settings"; pipButton.toolTip = "Picture in Picture"
 
         for l in [elapsed, total] {
             l.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -95,7 +93,7 @@ final class ControlBar: NSView {
         hoverBox.layer?.cornerRadius = 5
         hoverBox.isHidden = true
 
-        let views: [NSView] = [rew, playButton, fwd, volumeButton, volume, subButton, adjustButton, pipButton, gear, elapsed, total, seek, hoverBox]
+        let views: [NSView] = [rew, playButton, fwd, volumeButton, volume, subButton, adjustButton, pipButton, elapsed, total, seek, hoverBox]
         views.forEach { $0.translatesAutoresizingMaskIntoConstraints = false; content.addSubview($0) }
         hoverLabel.translatesAutoresizingMaskIntoConstraints = false
         hoverBox.addSubview(hoverLabel)
@@ -123,9 +121,7 @@ final class ControlBar: NSView {
             volume.widthAnchor.constraint(equalToConstant: 76), volume.heightAnchor.constraint(equalToConstant: 18),
             volume.trailingAnchor.constraint(lessThanOrEqualTo: rew.leadingAnchor, constant: -10),
 
-            gear.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            gear.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
-            pipButton.trailingAnchor.constraint(equalTo: gear.leadingAnchor, constant: -10),
+            pipButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             pipButton.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
             adjustButton.trailingAnchor.constraint(equalTo: pipButton.leadingAnchor, constant: -10),
             adjustButton.centerYAnchor.constraint(equalTo: playButton.centerYAnchor),
@@ -201,7 +197,6 @@ final class ControlBar: NSView {
     @objc private func subs(_ s: NSView) { delegate?.controlBarShowSubtitleMenu(from: subButton) }
     @objc private func adjust(_ s: NSView) { delegate?.controlBarShowVideoAdjust(from: adjustButton) }
     @objc private func pip() { delegate?.controlBarTogglePiP() }
-    @objc private func settings() { delegate?.controlBarShowSettings() }
     @objc private func toggleRemaining() { if !isLive { showRemaining.toggle() } }
 
     // Dragging the bar's background moves it (buttons and sliders handle their own clicks). Clicks never reach the

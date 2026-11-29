@@ -4,7 +4,7 @@ import AppKit
 
 /// App preferences, persisted in UserDefaults. Observable so the SwiftUI settings window and the
 /// player stay in sync.
-final class Settings: ObservableObject {
+final class Settings: ObservableObject, @unchecked Sendable {
     static let shared = Settings()
     private let d = UserDefaults.standard
 

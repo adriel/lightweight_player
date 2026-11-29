@@ -59,8 +59,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let sb = playerView.sidebar.model
         sb.onPickAudio = { [weak self] id in self?.setAudioTrack(id) }
         sb.onPickSubtitle = { [weak self] id in self?.selectSubtitle(id) }
-        sb.onLoadSubtitle = { [weak self] in self?.loadSubtitleFile() }
-        sb.onClose = { [weak self] in self?.playerView.setSidebarShown(false) }
+        sb.onLoadSubtitle = { [weak self] in self?.loadSubtitleFile(nil) }
+        sb.onSubtitleDelay = { [weak self] d in self?.changeSubtitleDelay(by: d) }
+        sb.onClose = { [weak self] in self?.setSidebar(false) }
         titleTags.onCropSettings = { (NSApp.delegate as? AppDelegate)?.showSettings(nil) }
         // Re-fit the title and the tag area whenever a tag changes (so nothing runs off the right edge).
         tagObserver = titleTags.objectWillChange.sink { [weak self] _ in DispatchQueue.main.async { self?.fitTitle() } }
@@ -266,16 +267,22 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     private func sizeWindowToVideo() {
         guard let window, let engine, !isFullScreen else { return }
+        undockSidebar(animated: false)
         let size = displaySize(engine.naturalSize)
         guard size.width > 0, size.height > 0 else { return }
         // fullSizeContentView: the content view covers the whole frame, so frame size == video size.
         window.aspectRatio = size
         let screen = (window.screen ?? NSScreen.main)!.visibleFrame
-        var w = min(size.width, screen.width * 0.8)
+        // 4K and up opens as large as the desktop allows, centred (like IINA); smaller videos at most 80%.
+        let px = engine.naturalSize
+        let big = max(px.width, px.height) >= 3800 || min(px.width, px.height) >= 2100
+        let cap: CGFloat = big ? 1 : 0.8
+        var w = min(size.width, screen.width * cap)
         var h = w * size.height / size.width
-        if h > screen.height * 0.8 { h = screen.height * 0.8; w = h * size.width / size.height }
+        if h > screen.height * cap { h = screen.height * cap; w = h * size.width / size.height }
         let frame = NSRect(x: 0, y: 0, width: w.rounded(), height: h.rounded())
-        var origin = NSPoint(x: window.frame.midX - frame.width / 2, y: window.frame.midY - frame.height / 2)
+        var origin = big ? NSPoint(x: screen.midX - frame.width / 2, y: screen.midY - frame.height / 2)
+                         : NSPoint(x: window.frame.midX - frame.width / 2, y: window.frame.midY - frame.height / 2)
         origin.x = min(max(origin.x, screen.minX), screen.maxX - frame.width)
         origin.y = min(max(origin.y, screen.minY), screen.maxY - frame.height)
         window.setFrame(NSRect(origin: origin, size: frame.size), display: true, animate: false)
@@ -289,8 +296,15 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     @objc func doubleSize(_ sender: Any?) { setVideoScale(2, "Double size") }
     @objc func fitToScreen(_ sender: Any?) { setVideoScale(nil, "Fit to screen") }
 
+    // MARK: Picture zoom (pinch, ⌘= / ⌘-, ⌥⌘0 fits again)
+
+    @objc func zoomInVideo(_ sender: Any?) { playerView.stepZoom(1.5) }
+    @objc func zoomOutVideo(_ sender: Any?) { playerView.stepZoom(1 / 1.5) }
+    @objc func resetVideoZoom(_ sender: Any?) { playerView.stepZoom(nil) }
+
     private func setVideoScale(_ k: Double?, _ label: String) {
         guard let window, let engine, !isFullScreen else { return }
+        undockSidebar(animated: false)
         let px = displaySize(engine.naturalSize)
         guard px.width > 0, px.height > 0, let screen = window.screen ?? NSScreen.main else { return }
         let vf = screen.visibleFrame
@@ -426,16 +440,23 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         guard let window, let engine, !isFullScreen else { return }
         let size = displaySize(engine.naturalSize)
         guard size.width > 0, size.height > 0 else { return }
-        window.aspectRatio = size
+        // Docked sidebar: size the picture part and keep the sidebar's width beside it; the aspect lock waits.
+        let extra = playerView.isSidebarDocked ? SidebarContainer.width : 0
+        if extra > 0 { sidebarDock?.aspect = size } else { window.aspectRatio = size }
         let screen = (window.screen ?? NSScreen.main)!.visibleFrame
         var f = window.frame
-        let w = min(f.height * size.width / size.height, screen.width)
+        var w = min(f.height * size.width / size.height, screen.width - extra)
         let h = w * size.height / size.width
+        w += extra
         f.origin.x += (f.width - w) / 2
         f.origin.y += (f.height - h) / 2
         f.size = NSSize(width: w.rounded(), height: h.rounded())
         f.origin.x = min(max(f.origin.x, screen.minX), screen.maxX - f.width)
         window.animator().setFrame(f, display: true)
+        if extra > 0 {
+            sidebarDock?.after = f
+            sidebarDock?.before = NSRect(x: f.minX, y: f.minY, width: f.width - extra, height: f.height)
+        }
     }
 
     private func closeEngine() {
@@ -467,8 +488,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let now = engine.currentTime
         playerView.setBuffering(engine.buffering)
         if selectedSubtitle != nil {
-            playerView.showSubtitle(engine.cues.text(at: now))
-            playerView.showBitmaps(engine.cues.bitmaps(at: now), videoSize: engine.naturalSize)
+            let t = now - subtitleDelay                  // positive delay: subtitles appear later
+            playerView.showSubtitle(engine.cues.text(at: t))
+            playerView.showBitmaps(engine.cues.bitmaps(at: t), videoSize: engine.naturalSize)
         }
         // Control bar only needs ~4 Hz, and nothing at all while hidden.
         if controlsVisible && tickCount % 2 == 0 {
@@ -510,9 +532,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         setTitlebarVisible(false)
     }
 
-    /// Trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
+    /// ⌥ + trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
     func playerViewMagnify(_ factor: CGFloat, ended: Bool) {
         guard let window, !isFullScreen, engine != nil, let screen = window.screen ?? NSScreen.main else { return }
+        undockSidebar(animated: false)
         let f = window.frame
         let vf = screen.visibleFrame
         var w = f.width * factor
@@ -569,7 +592,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case 125: changeVolume(-settings.volumeStep / 100); return true                      // ↓
         case 49: togglePlay(); return true                                                    // space
         case 53:                                                                              // esc
-            if playerView.isSidebarShown { playerView.setSidebarShown(false); return true }
+            if playerView.isSidebarShown { setSidebar(false); return true }
             if isFullScreen { toggleFullScreen(); return true }
             return false
         default: break
@@ -582,6 +605,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case "l": toggleLoop(nil); return true
         case "s": cycleSubtitles(); return true
         case "a": cycleAudioTrack(nil); return true
+        case "z": changeSubtitleDelay(by: -0.1); return true
+        case "x": changeSubtitleDelay(by: 0.1); return true
         case ".": stepForward(nil); return true
         case ",": stepBackward(nil); return true
         default: break
@@ -714,7 +739,6 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         ThumbnailCache.trimToSettings()
     }
 
-    func controlBarShowSettings() { (NSApp.delegate as? AppDelegate)?.showSettings(nil) }
     func controlBarTogglePiP() {
         guard let pip else { return }
         if pip.isPictureInPictureActive { pip.stopPictureInPicture() } else { pip.startPictureInPicture() }
@@ -728,18 +752,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             menu.addItem(.separator())
             menu.addItem(NSMenuItem.sectionHeader(title: "Subtitles"))
         }
-        let off = NSMenuItem(title: "Off", action: #selector(pickSubtitle(_:)), keyEquivalent: "")
-        off.tag = -1; off.target = self; off.state = selectedSubtitle == nil ? .on : .off
-        menu.addItem(off)
+        for item in subtitleTrackItems() { menu.addItem(item) }
         menu.addItem(.separator())
-        for t in subtitleTracks {
-            let item = NSMenuItem(title: t.displayName, action: t.kind != .unsupported ? #selector(pickSubtitle(_:)) : nil, keyEquivalent: "")
-            item.tag = t.id; item.target = self
-            item.state = selectedSubtitle == t.id ? .on : .off
-            menu.addItem(item)
-        }
-        menu.addItem(.separator())
-        let load = NSMenuItem(title: "Load Subtitle File…", action: #selector(loadSubtitleFile), keyEquivalent: "")
+        let load = NSMenuItem(title: "Load Subtitle File…", action: #selector(loadSubtitleFile(_:)), keyEquivalent: "")
         load.target = self
         menu.addItem(load)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
@@ -748,27 +763,72 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     /// Sliders button: toggles the sidebar on its Video tab (switches to it if another tab is showing).
     func controlBarShowVideoAdjust(from view: NSView) {
         let sb = playerView.sidebar.model
-        if playerView.isSidebarShown && sb.tab == .video { playerView.setSidebarShown(false); return }
+        if playerView.isSidebarShown && sb.tab == .video { setSidebar(false); return }
         sb.tab = .video
-        showSidebar()
+        setSidebar(true)
     }
 
-    private func showSidebar() {
-        refreshSidebar()
-        playerView.setSidebarShown(true)
+    @objc func toggleSettingsSidebar(_ sender: Any?) { setSidebar(!playerView.isSidebarShown) }
+    func playerViewCloseSidebar() { setSidebar(false) }
+
+    // A small window would be mostly covered by the sidebar: then the window grows to the right by the sidebar's
+    // width (the picture keeps its size) and shrinks back when it closes.
+    private var sidebarDock: (before: NSRect, after: NSRect, aspect: NSSize)?
+
+    private func setSidebar(_ show: Bool) {
+        guard show != playerView.isSidebarShown, let window, !fullScreenAnimating else { return }
+        if show {
+            refreshSidebar()
+            let w = SidebarContainer.width
+            if !isFullScreen, window.frame.width * 0.4 < w, let vf = (window.screen ?? NSScreen.main)?.visibleFrame {
+                let before = window.frame
+                var after = before
+                after.size.width += w
+                after.origin.x = max(vf.minX, min(after.origin.x, vf.maxX - after.width))
+                sidebarDock = (before, after, window.aspectRatio)
+                window.resizeIncrements = NSSize(width: 1, height: 1)     // drop the aspect lock while docked
+                playerView.dockSidebar(holdingStageWidth: before.width)
+                animate(window, to: after) { [weak self] in self?.playerView.releaseStage() }
+            } else {
+                playerView.setSidebarShown(true)
+            }
+        } else if playerView.isSidebarDocked {
+            undockSidebar(animated: true)
+        } else {
+            playerView.setSidebarShown(false)
+        }
     }
 
-    @objc func toggleSettingsSidebar(_ sender: Any?) {
-        if playerView.isSidebarShown { playerView.setSidebarShown(false) } else { showSidebar() }
+    /// Closes the docked sidebar and gives the window back its width (instantly when `animated` is false,
+    /// e.g. before full screen or a size change).
+    private func undockSidebar(animated: Bool) {
+        guard let window, playerView.isSidebarDocked else { return }
+        let dock = sidebarDock
+        sidebarDock = nil
+        let stageWidth = max(window.frame.width - SidebarContainer.width, window.minSize.width)
+        var target = window.frame
+        target.size.width = stageWidth
+        if let dock, window.frame == dock.after { target = dock.before }      // not moved or resized meanwhile
+        let resized = target.size != dock?.before.size
+        playerView.beginUndock(holdingStageWidth: stageWidth)
+        let finish = { [weak self] in
+            guard let self else { return }
+            self.playerView.finishUndock()
+            if let a = dock?.aspect, a.width > 0 { window.aspectRatio = a }
+            if resized { self.adjustWindowAspect() }
+        }
+        if animated { animate(window, to: target, completion: finish) }
+        else { window.setFrame(target, display: true); finish() }
     }
 
     /// Keeps the sidebar's track lists in step with the engine and the current selections.
     private func refreshSidebar() {
         let sb = playerView.sidebar.model
-        sb.audioTracks = (engine?.audioTracks ?? []).map { .init(id: $0.id, name: $0.displayName, detail: "") }
+        sb.audioTracks = (engine?.audioTracks ?? []).enumerated().map { .init(id: $1.id, name: $1.label(number: $0 + 1), detail: "") }
         sb.selectedAudio = engine?.selectedAudioTrack
-        sb.subtitleTracks = subtitleTracks.map { .init(id: $0.id, name: $0.displayName, detail: $0.codec.uppercased(), enabled: $0.kind != .unsupported) }
+        sb.subtitleTracks = subtitleTracks.enumerated().map { .init(id: $1.id, name: $1.label(number: $0 + 1), detail: "", enabled: $1.kind != .unsupported) }
         sb.selectedSubtitle = selectedSubtitle
+        sb.subtitleDelay = subtitleDelay
     }
 
     // MARK: Subtitles
@@ -776,6 +836,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     private func setupSubtitles() {
         guard let engine else { return }
         subtitleTracks = engine.subtitleTracks
+        subtitleDelay = 0
         externalCues.removeAll()
         if let url = currentURL, settings.loadSidecarSubtitles {
             for (i, f) in SubtitleFileParser.sidecars(for: url).enumerated() {
@@ -815,6 +876,50 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     }
 
     @objc private func pickSubtitle(_ item: NSMenuItem) { selectSubtitle(item.tag < 0 ? nil : item.tag) }
+
+    /// "<None>" plus every subtitle track, IINA-style (menu bar Subtitles › Subtitle Track and the control bar).
+    func subtitleTrackItems() -> [NSMenuItem] {
+        guard engine != nil else { return [] }
+        let off = NSMenuItem(title: "<None>", action: #selector(pickSubtitle(_:)), keyEquivalent: "")
+        off.tag = -1; off.target = self; off.state = selectedSubtitle == nil ? .on : .off
+        return [off] + subtitleTracks.enumerated().map { n, t in
+            let item = NSMenuItem(title: t.label(number: n + 1), action: t.kind != .unsupported ? #selector(pickSubtitle(_:)) : nil, keyEquivalent: "")
+            item.tag = t.id; item.target = self
+            item.state = selectedSubtitle == t.id ? .on : .off
+            return item
+        }
+    }
+    private func subtitleName(_ id: Int?) -> String {
+        guard let id, let n = subtitleTracks.firstIndex(where: { $0.id == id }) else { return "Off" }
+        return subtitleTracks[n].label(number: n + 1)
+    }
+
+    @objc func nextSubtitleTrack(_ sender: Any?) { cycleSubtitles() }
+
+    // Subtitle delay (this video only; positive = later) and text size (all videos, Settings › Subtitles).
+    private var subtitleDelay = 0.0
+    private func changeSubtitleDelay(by d: Double) {
+        subtitleDelay = d == 0 ? 0 : ((subtitleDelay + d) * 10).rounded() / 10
+        refreshSidebar()
+        playerView.flash(subtitleDelay == 0 ? "Subtitle delay: 0 s" : String(format: "Subtitle delay: %+.1f s", subtitleDelay))
+    }
+    @objc func increaseSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: 0.1) }
+    @objc func decreaseSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: -0.1) }
+    @objc func resetSubtitleDelay(_ sender: Any?) { changeSubtitleDelay(by: 0) }
+
+    private func changeSubtitleSize(_ d: Double?) {
+        settings.subtitleFontSize = d.map { min(2.0, max(0.6, ((settings.subtitleFontSize + $0) * 10).rounded() / 10)) } ?? 1
+        playerView.flash(String(format: "Subtitle size: %.0f%%", settings.subtitleFontSize * 100))
+    }
+    @objc func increaseSubtitleSize(_ sender: Any?) { changeSubtitleSize(0.1) }
+    @objc func decreaseSubtitleSize(_ sender: Any?) { changeSubtitleSize(-0.1) }
+    @objc func resetSubtitleSize(_ sender: Any?) { changeSubtitleSize(nil) }
+
+    /// Subtitles › Subtitle Settings: the sidebar on its Subtitles tab.
+    @objc func showSubtitleSettings(_ sender: Any?) {
+        playerView.sidebar.model.tab = .subtitles
+        setSidebar(true)
+    }
 
     // MARK: Title bar tags
 
@@ -895,7 +1000,13 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         if item.action == #selector(showCurrentFileInFinder(_:)) { return currentURL?.isFileURL == true }
         if item.action == #selector(toggleAutoCrop(_:)) { item.state = settings.autoCrop ? .on : .off }
         if item.action == #selector(cycleLook(_:)) { return !(engine?.looks.isEmpty ?? true) }
+        if item.action == #selector(zoomInVideo(_:)) { return engine != nil }
+        if item.action == #selector(zoomOutVideo(_:)) || item.action == #selector(resetVideoZoom(_:)) { return engine != nil && playerView.zoom > 1 }
         if item.action == #selector(toggleLoop(_:)) { item.state = playerView.sidebar.model.loop ? .on : .off; return engine != nil }
+        let needsVideo: [Selector] = [#selector(nextSubtitleTrack(_:)), #selector(loadSubtitleFile(_:)), #selector(increaseSubtitleDelay(_:)),
+                                      #selector(decreaseSubtitleDelay(_:)), #selector(resetSubtitleDelay(_:)), #selector(showSubtitleSettings(_:)),
+                                      #selector(cycleAudioTrack(_:))]
+        if let a = item.action, needsVideo.contains(a) { return engine != nil }
         return true
     }
 
@@ -908,8 +1019,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
 
     func audioTrackItems() -> [NSMenuItem] {
         guard let engine else { return [] }
-        return engine.audioTracks.map { t in
-            let i = NSMenuItem(title: t.displayName, action: #selector(pickAudioTrack(_:)), keyEquivalent: "")
+        return engine.audioTracks.enumerated().map { n, t in
+            let i = NSMenuItem(title: t.label(number: n + 1), action: #selector(pickAudioTrack(_:)), keyEquivalent: "")
             i.tag = t.id; i.target = self
             i.state = engine.selectedAudioTrack == t.id ? .on : .off
             return i
@@ -923,9 +1034,9 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         setAudioTrack(ids[(i + 1) % ids.count])
     }
     private func setAudioTrack(_ id: Int) {
-        guard let engine, let t = engine.audioTracks.first(where: { $0.id == id }) else { return }
+        guard let engine, let n = engine.audioTracks.firstIndex(where: { $0.id == id }) else { return }
         engine.selectAudioTrack(id)
-        playerView.flash("Audio: " + t.displayName)
+        playerView.flash("Audio: " + engine.audioTracks[n].label(number: n + 1))
         refreshSidebar()
     }
 
@@ -992,10 +1103,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let i = ids.firstIndex(of: selectedSubtitle) ?? 0
         let next = ids[(i + 1) % ids.count]
         selectSubtitle(next)
-        playerView.flash("Subtitles: " + (next.flatMap { id in subtitleTracks.first { $0.id == id }?.displayName } ?? "Off"))
+        playerView.flash("Subtitles: " + subtitleName(next))
     }
 
-    @objc func loadSubtitleFile() {
+    @objc func loadSubtitleFile(_ sender: Any?) {
         let p = NSOpenPanel()
         p.allowedContentTypes = ["srt", "vtt", "ass", "ssa"].compactMap { UTType(filenameExtension: $0) }
         p.beginSheetModal(for: window!) { [weak self] r in
@@ -1106,6 +1217,10 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func toggleFullScreen() {
         guard let window = window as? PlayerWindow, !fullScreenAnimating else { return }
         if let saved = liveFullScreen { exitLiveFullScreen(saved); return }
+        if playerView.isSidebarDocked {          // full screen has room: keep the sidebar open, over the picture
+            undockSidebar(animated: false)
+            playerView.setSidebarShown(true, animated: false)
+        }
         if window.styleMask.contains(.fullScreen) || settings.nativeFullScreen { window.nativeToggleFullScreen(); return }
         if let screen = window.screen ?? NSScreen.main { enterLiveFullScreen(screen) }
     }
@@ -1115,6 +1230,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         liveFullScreen = (window.frame, window.styleMask, window.aspectRatio)
         NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
         window.styleMask = [.borderless, .fullSizeContentView]
+        window.hasShadow = false        // the shadow brings a faint grey outline along the screen edges
         window.resizeIncrements = NSSize(width: 1, height: 1)     // clears the aspect-ratio constraint
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(playerView)
@@ -1130,6 +1246,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         playerView.videoTopInset = 0
         animate(window, to: saved.frame) { [weak self] in
             window.styleMask = saved.style
+            window.hasShadow = true
             // Going borderless for full screen drops the title bar's accessories, and restoring the title bar
             // doesn't bring them back: re-attach the tags.
             if let tags = self?.tagsAccessory, !window.titlebarAccessoryViewControllers.contains(tags) {
