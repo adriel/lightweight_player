@@ -13,7 +13,7 @@ Press **⌘I** for the inspector: pipeline, decoder actually in use (VideoToolbo
 ## Build
 
 ```bash
-brew install ffmpeg xcodegen   # mpv only needed for the LightBench target
+brew install ffmpeg xcodegen   # built against FFmpeg 9.1; mpv only needed for the LightBench target
 Bench/build.sh                 # builds build/Build/Products/Release/LightPlayer.app
 SCHEME=LightBench Bench/build.sh
 ```
@@ -36,7 +36,8 @@ SCHEME=LightBench Bench/build.sh
 - Streams: the seek bar shows downloaded ranges as a lighter band (IINA-style). When the demuxer is starved (a read waits on the network) the clock is held and a centred "Buffering… N% · speed" HUD shows; playback resumes once ~3 s of data is buffered ahead or the download is complete (mpv's cache-pause idea). `LP_NET_THROTTLE=<KB/s>` caps bandwidth to reproduce it; `LP_BUFFER_DEBUG=1` logs the decisions.
 - Brightness / contrast / gamma are remembered per file (other files start neutral); the sliders edit the front window's file.
 - Several videos at once (like IINA): opening a file when the front player has a video opens a new, offset window; closing the last window leaves the app running (Dock icon → Welcome window). Welcome window is resizable and remembers its size.
-- Trackpad pinch resizes the player window (keeps the aspect, stays on screen); controls and title bar hide as soon as the pointer leaves a playing window.
+- Zoom: trackpad pinch zooms the picture around the pointer, as far as you like (up to 400×, e.g. ~10×5 source pixels of a 4K frame in a full-screen window); two-finger scroll or a drag pans while zoomed, a two-finger double-tap toggles 2× / fit, View › Zoom In / Zoom Out (⌘= / ⌘-) and **Z** fits again. The video layer is just enlarged and offset (no transform, no copy, no masking unless the picture doesn't fill the window), so the compositor scales the decoded surface: no extra memory or CPU at any zoom (measured 52–54 MB / ~5% CPU for 1080p H.264 at 1× and 38×). ⌥-pinch resizes the window instead (keeps the aspect, stays on screen).
+- Controls and title bar hide as soon as the pointer leaves a playing window.
 - YouTube and Twitch links (Open URL, web links, command line) are resolved with yt-dlp (`brew install yt-dlp`): Twitch / live → HLS via AVPlayer; YouTube's separate high-quality files (VP9 ≤1440p or H.264 ≤1080p + stereo AAC) → the FFmpeg engine with two inputs (AVFoundation stalls on them). Buffering holds the clock until both inputs have ~3 s ahead. History keeps the page link, so reopening resolves fresh stream URLs.
 - Loop: Playback › Loop (⌘L), the L key or the sidebar switch replays the video from the start when it ends. Without loop the player stops on the last frame, paused, with the controls shown; Space plays it again from the start.
 - Settings sidebar (like IINA): the control bar's sliders button or View › Video, Audio & Subtitle Settings (⌃⌘S) slides a dark panel in from the right with **Video** (loop, crop black bars, HDR (off and greyed out for SDR videos), brightness / contrast / gamma saved per file), **Audio** (track picker) and **Subtitles** (track picker, load a subtitle file) tabs. Click the video, press Esc or the button again to close it.

@@ -126,7 +126,8 @@ final class SWAudioDecoder {
             let srcOff = planar ? 0 : c
             switch fmt {
             case AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP:
-                cblas_scopy(Int32(n), src.assumingMemoryBound(to: Float.self) + srcOff, Int32(srcStride), dst + c, Int32(ch))
+                var one: Float = 1                      // strided copy (interleave)
+                vDSP_vsmul(src.assumingMemoryBound(to: Float.self) + srcOff, srcStride, &one, dst + c, ch, vDSP_Length(n))
             case AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S32P:
                 vDSP_vflt32(src.assumingMemoryBound(to: Int32.self) + srcOff, srcStride, dst + c, ch, vDSP_Length(n))
                 var scale = Float(1.0 / 2147483648.0)

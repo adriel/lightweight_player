@@ -1,6 +1,6 @@
 import AppKit
 
-protocol ControlBarDelegate: AnyObject {
+@MainActor protocol ControlBarDelegate: AnyObject {
     func controlBarTogglePlay()
     func controlBarSkip(_ seconds: Double)
     func controlBarSeek(fraction: Double, final: Bool)

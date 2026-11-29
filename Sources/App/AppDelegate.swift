@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private var players: [PlayerWindowController] = []
     private var settingsWindow: SettingsWindowController?
     private lazy var inspector: InspectorController = {
@@ -209,6 +209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.addItem(item("Normal Size", #selector(PlayerWindowController.normalSize(_:)), "1"))
         view.addItem(item("Double Size", #selector(PlayerWindowController.doubleSize(_:)), "2"))
         view.addItem(item("Fit to Screen", #selector(PlayerWindowController.fitToScreen(_:)), "3"))
+        view.addItem(.separator())
+        view.addItem(item("Zoom In", #selector(PlayerWindowController.zoomInVideo(_:)), "="))
+        view.addItem(item("Zoom Out", #selector(PlayerWindowController.zoomOutVideo(_:)), "-"))
+        view.addItem(item("Zoom to Fit   ( Z )", #selector(PlayerWindowController.resetVideoZoom(_:))))
         main.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
 
         let playback = NSMenu(title: "Playback")

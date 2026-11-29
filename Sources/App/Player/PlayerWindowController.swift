@@ -294,6 +294,12 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     @objc func doubleSize(_ sender: Any?) { setVideoScale(2, "Double size") }
     @objc func fitToScreen(_ sender: Any?) { setVideoScale(nil, "Fit to screen") }
 
+    // MARK: Picture zoom (pinch, ⌘= / ⌘-, Z fits again)
+
+    @objc func zoomInVideo(_ sender: Any?) { playerView.stepZoom(1.5) }
+    @objc func zoomOutVideo(_ sender: Any?) { playerView.stepZoom(1 / 1.5) }
+    @objc func resetVideoZoom(_ sender: Any?) { playerView.stepZoom(nil) }
+
     private func setVideoScale(_ k: Double?, _ label: String) {
         guard let window, let engine, !isFullScreen else { return }
         undockSidebar(animated: false)
@@ -523,7 +529,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         setTitlebarVisible(false)
     }
 
-    /// Trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
+    /// ⌥ + trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
     func playerViewMagnify(_ factor: CGFloat, ended: Bool) {
         guard let window, !isFullScreen, engine != nil, let screen = window.screen ?? NSScreen.main else { return }
         undockSidebar(animated: false)
@@ -593,6 +599,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         case "m": controlBarToggleMute(); return true
         case "c": toggleAutoCrop(nil); return true
         case "l": toggleLoop(nil); return true
+        case "z": resetVideoZoom(nil); return true
         case "s": cycleSubtitles(); return true
         case "a": cycleAudioTrack(nil); return true
         case ".": stepForward(nil); return true
@@ -939,6 +946,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(showCurrentFileInFinder(_:)) { return currentURL?.isFileURL == true }
         if item.action == #selector(toggleAutoCrop(_:)) { item.state = settings.autoCrop ? .on : .off }
+        if item.action == #selector(zoomInVideo(_:)) { return engine != nil }
+        if item.action == #selector(zoomOutVideo(_:)) || item.action == #selector(resetVideoZoom(_:)) { return engine != nil && playerView.zoom > 1 }
         if item.action == #selector(toggleLoop(_:)) { item.state = playerView.sidebar.model.loop ? .on : .off; return engine != nil }
         return true
     }

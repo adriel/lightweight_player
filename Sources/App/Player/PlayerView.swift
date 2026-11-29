@@ -1,7 +1,7 @@
 import AppKit
 import UniformTypeIdentifiers
 
-protocol PlayerViewDelegate: AnyObject {
+@MainActor protocol PlayerViewDelegate: AnyObject {
     func playerViewDoubleClicked()
     func playerViewDropped(_ urls: [URL])
     func playerViewMouseActivity()
@@ -134,6 +134,7 @@ final class PlayerView: NSView {
         videoView = v
         placeholder.isHidden = v != nil
         guard let v else { return }
+        if let host = v as? LayerHostView { host.onZoomChange = { [weak self] z in self?.zoomChanged(z) } }
         v.frame = bounds
         v.autoresizingMask = [.width, .height]
         addSubview(v, positioned: .below, relativeTo: subtitleLabel)
@@ -203,6 +204,7 @@ final class PlayerView: NSView {
     override func layout() {
         super.layout()
         videoView?.frame = NSRect(x: 0, y: 0, width: stage.frame.width, height: max(0, bounds.height - videoTopInset))
+        zoomHost?.clipsOverflow = videoTopInset > 0 || isSidebarDocked
         applySavedBarPosition()
         layoutSubtitleFont()
         layoutBitmaps()
@@ -405,13 +407,67 @@ final class PlayerView: NSView {
     override func mouseMoved(with e: NSEvent) { delegate?.playerViewMouseActivity() }
     override func mouseEntered(with e: NSEvent) { delegate?.playerViewMouseActivity() }
     override func mouseExited(with e: NSEvent) { delegate?.playerViewMouseExited() }
-    /// Trackpad pinch resizes the player window.
-    override func magnify(with e: NSEvent) { delegate?.playerViewMagnify(1 + e.magnification, ended: e.phase == .ended || e.phase == .cancelled) }
+    // MARK: Zoom & pan
+    // Pinch zooms the picture around the pointer (⌥-pinch resizes the window instead); two-finger scroll or a
+    // drag pans while zoomed; a two-finger double-tap toggles 2× / fit.
+
+    private var zoomHost: LayerHostView? { videoView as? LayerHostView }
+    var zoom: CGFloat { zoomHost?.zoom ?? 1 }
+    private var panLast: NSPoint?
+
+    private func isOverSidebar(_ e: NSEvent) -> Bool {
+        isSidebarShown && sidebar.frame.contains(convert(e.locationInWindow, from: nil))
+    }
+
+    private func hostPoint(_ e: NSEvent) -> CGPoint? { zoomHost.map { $0.convert(e.locationInWindow, from: nil) } }
+
+    override func magnify(with e: NSEvent) {
+        if e.modifierFlags.contains(.option) {
+            delegate?.playerViewMagnify(1 + e.magnification, ended: e.phase == .ended || e.phase == .cancelled)
+            return
+        }
+        guard let host = zoomHost, !isOverSidebar(e) else { return }
+        host.setZoom(host.zoom * (1 + e.magnification), around: hostPoint(e))
+    }
+
+    override func smartMagnify(with e: NSEvent) {
+        guard let host = zoomHost, !isOverSidebar(e) else { return }
+        host.setZoom(host.zoom > 1 ? 1 : 2, around: hostPoint(e), animated: true)
+    }
+
+    override func scrollWheel(with e: NSEvent) {
+        guard let host = zoomHost, host.zoom > 1, !isOverSidebar(e) else { super.scrollWheel(with: e); return }
+        let k: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 12          // mouse wheel: lines, not points
+        host.panBy(dx: e.scrollingDeltaX * k, dy: -e.scrollingDeltaY * k)
+    }
+
+    /// Zoom in/out by a step around the centre (menu, keyboard); nil resets to fit.
+    func stepZoom(_ factor: CGFloat?) {
+        guard let host = zoomHost else { return }
+        host.setZoom(factor.map { host.zoom * $0 } ?? 1, animated: true)
+    }
+
+    fileprivate func zoomChanged(_ z: CGFloat) {
+        flash(z <= 1.001 ? "Zoom: fit" : String(format: z < 10 ? "Zoom %.1f×" : "Zoom %.0f×", z))
+    }
+
     override func mouseDown(with e: NSEvent) {
         // A click on the video closes the sidebar (and does nothing else).
         if isSidebarShown { delegate?.playerViewCloseSidebar(); return }
-        if e.clickCount == 2 { delegate?.playerViewDoubleClicked() }
+        if e.clickCount == 2 { panLast = nil; delegate?.playerViewDoubleClicked() }
+        else if zoom > 1 { panLast = e.locationInWindow; NSCursor.closedHand.push() }   // drag pans the zoomed picture
         else { window?.performDrag(with: e) }
+    }
+    override func mouseDragged(with e: NSEvent) {
+        guard let last = panLast, let host = zoomHost else { return }
+        let p = e.locationInWindow
+        host.panBy(dx: p.x - last.x, dy: p.y - last.y)
+        panLast = p
+    }
+    override func mouseUp(with e: NSEvent) {
+        guard panLast != nil else { return }
+        panLast = nil
+        NSCursor.pop()
     }
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
