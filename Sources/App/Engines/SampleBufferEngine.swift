@@ -26,6 +26,12 @@ final class SampleBufferEngine: PlayerEngine {
     /// Feed queue: the audio task while it waits out audioMayWait (see wakeAudio).
     private var audioWake: CheckedContinuation<Void, Never>?
     private var videoFailed = false                                      // main
+    /// Feed queue: bumped by an audio-only refill (separate audio input), so the replaced audio task stops.
+    private var audioGeneration = 0
+    /// Feed queue: listeners for renderingEventsAfterFinishedEnqueuing, started once a feed has enqueued its last
+    /// sample (end of stream); stopped with the feed.
+    private var videoEvents: Task<Void, Never>?, audioEvents: Task<Void, Never>?
+    private var audioRefillPending = false                               // main
 
     private var demuxer: FFDemuxer?
     // Packets demuxed for one renderer while feeding the other. Bounded by the renderers' own lead.
@@ -387,9 +393,13 @@ final class SampleBufferEngine: PlayerEngine {
 
     /// Paused: an accurate seek to the frame on screen re-decodes it in the current look. Returns the seek's generation.
     @discardableResult private func reshowCurrentFrame() -> Int {
+        performSeek(max(0, currentFrameStart() + 1e-4), accurate: true, forward: false, scrub: false, keepFade: true)
+    }
+
+    /// Main: start time of the frame on screen (on the stream's frame grid).
+    private func currentFrameStart() -> Double {
         let fd = frameDuration
-        let cur = frameBase + ((currentTime - frameBase) / fd + 1e-3).rounded(.down) * fd
-        return performSeek(max(0, cur + 1e-4), accurate: true, forward: false, scrub: false, keepFade: true)
+        return frameBase + ((currentTime - frameBase) / fd + 1e-3).rounded(.down) * fd
     }
     private var stillFadeGen: Int?
 
@@ -726,8 +736,9 @@ final class SampleBufferEngine: PlayerEngine {
     private static let audioLeadOverVideo = 0.25
 
     /// What a feed task does next: enqueue this sample (and stop after it if `last`), try again shortly (input not
-    /// there yet), wait for wakeAudio (audio only), or stop (end of stream, seek, scrub hold, close).
-    private enum Feed { case sample(CMSampleBuffer, last: Bool), retry(after: Double), wait, end }
+    /// there yet), wait for wakeAudio (audio only), stop at the end of the stream (and listen for the renderer's
+    /// events from then on), or just stop (seek, scrub hold, refill, close).
+    private enum Feed { case sample(CMSampleBuffer, last: Bool), retry(after: Double), wait, finished, end }
 
     /// Feed queue. Starts a task per renderer for the current generation. Each one first waits for the previous
     /// generation's task to finish and flushes once more, so a sample that task had already demuxed can't land
@@ -742,6 +753,7 @@ final class SampleBufferEngine: PlayerEngine {
     /// Feed queue: ends both tasks (a pending enqueue returns at the flush) and empties the renderers.
     private func stopFeeding() {
         videoTask?.cancel(); audioTask?.cancel()
+        videoEvents?.cancel(); audioEvents?.cancel(); videoEvents = nil; audioEvents = nil
         wakeAudio()
         videoReceiver?.flush()
         audioReceiver.flush()
@@ -751,7 +763,7 @@ final class SampleBufferEngine: PlayerEngine {
     private static func onQueue<T>(_ q: DispatchQueue, _ body: @escaping () -> T) async -> T {
         await withCheckedContinuation { c in q.async { c.resume(returning: body()) } }
     }
-    private static func onQueue(_ q: DispatchQueue, _ body: @escaping () -> Void) { q.async(execute: body) }
+    private static func runOnQueue(_ q: DispatchQueue, _ body: @escaping () -> Void) { q.async(execute: body) }
 
     private func startVideoTask(_ r: AVSampleBufferVideoRenderer.Receiver, _ gen: Int) {
         let prev = videoTask, q = queue
@@ -761,6 +773,21 @@ final class SampleBufferEngine: PlayerEngine {
                 let feed = await Self.onQueue(q) { self?.produceVideo(gen) ?? .end }
                 switch feed {
                 case .end, .wait: return
+                case .finished:
+                    // Nothing more to enqueue: decode failures of the last frames now arrive as rendering events.
+                    let events = Task.detached { [weak self] in
+                        for await event in r.renderingEventsAfterFinishedEnqueuing {
+                            if Task.isCancelled { break }
+                            switch event {
+                            case .didFailToDecode(let errors): self?.reportVideoFailure(errors.first)
+                            case .requiresFlushToResumeDecoding(let e), .failed(let e): self?.reportVideoFailure(e)
+                            @unknown default: break
+                            }
+                        }
+                        if SampleBufferEngine.eventsDebug { NSLog("events: video listener ended") }
+                    }
+                    Self.runOnQueue(q) { if let self, gen == self.generation { self.videoEvents = events; if Self.eventsDebug { NSLog("events: video listener started at %.2f", self.synchronizer.currentTime().seconds) } } else { events.cancel() } }
+                    return
                 case .retry(let t): try? await Task.sleep(for: .seconds(t))
                 case .sample(let sb, let last):
                     let result: AVSampleBufferVideoRenderer.Receiver.EnqueueResult
@@ -786,25 +813,43 @@ final class SampleBufferEngine: PlayerEngine {
     }
 
     private func startAudioTask(_ gen: Int) {
-        let prev = audioTask, q = queue, r = audioReceiver
+        audioGeneration += 1
+        let prev = audioTask, q = queue, r = audioReceiver, agen = audioGeneration
         audioTask = Task.detached(priority: .userInitiated) { [weak self] in
             if let prev { await prev.value; r.flush() }
             while !Task.isCancelled {
-                let feed = await Self.onQueue(q) { self?.produceAudio(gen) ?? .end }
+                let feed = await Self.onQueue(q) { self?.produceAudio(gen, agen) ?? .end }
                 switch feed {
                 case .end: return
+                case .finished:
+                    // The tail is still playing, but with nothing left to enqueue a flush suggestion can't come back as an
+                    // EnqueueResult any more; it comes as a rendering event.
+                    let events = Task.detached { [weak self] in
+                        for await event in r.renderingEventsAfterFinishedEnqueuing {
+                            if Task.isCancelled { break }
+                            switch event {
+                            case .wasFlushedAutomatically(let t): self?.audioNeedsRefill(String(format: "flushed automatically at %.2f s", t.seconds))
+                            case .outputConfigurationChanged: self?.audioNeedsRefill("output configuration changed")
+                            case .failed(let e): NSLog("audio renderer failed: %@", "\(e)")
+                            @unknown default: break
+                            }
+                        }
+                        if SampleBufferEngine.eventsDebug { NSLog("events: audio listener ended") }
+                    }
+                    Self.runOnQueue(q) { if let self, agen == self.audioGeneration { self.audioEvents = events; if Self.eventsDebug { NSLog("events: audio listener started at %.2f", self.synchronizer.currentTime().seconds) } } else { events.cancel() } }
+                    return
                 case .retry(let t): try? await Task.sleep(for: .seconds(t))
                 case .wait:
                     // Parked on the feed queue until video catches up (resumeAudioIfThrottled) or the task is stopped.
                     let _: Void = await withCheckedContinuation { c in
-                        Self.onQueue(q) { if let self { self.parkAudio(c, gen) } else { c.resume() } }
+                        Self.runOnQueue(q) { if let self { self.parkAudio(c, agen) } else { c.resume() } }
                     }
                 case .sample(let sb, _):
                     let result: AVSampleBufferAudioRenderer.Receiver.EnqueueResult
                     do { result = try await r.enqueue(CMReadySampleBuffer(unsafeBuffer: sb)) } catch { return }
                     switch result {
                     case .enqueued, .cancelledDueToFlush: break
-                    case .enqueuedWithSuggestedFlush(let reasons): NSLog("audio renderer suggests a flush: %@", "\(reasons)")
+                    case .enqueuedWithSuggestedFlush(let reasons): self?.audioNeedsRefill(reasons.map(Self.describe).joined(separator: ", "))
                     case .cancelledDueToError(let e): NSLog("audio renderer failed: %@", "\(e)"); return
                     @unknown default: break
                     }
@@ -813,9 +858,60 @@ final class SampleBufferEngine: PlayerEngine {
         }
     }
 
-    /// Feed queue: parks the audio task until wakeAudio (unless it was already woken, or the generation moved on).
-    private func parkAudio(_ c: CheckedContinuation<Void, Never>, _ gen: Int) {
-        if audioThrottled, gen == generation, audioWake == nil { audioWake = c } else { c.resume() }
+    /// Feed queue: parks the audio task until wakeAudio (unless it was already woken, or the task was replaced).
+    private func parkAudio(_ c: CheckedContinuation<Void, Never>, _ agen: Int) {
+        if audioThrottled, agen == audioGeneration, audioWake == nil { audioWake = c } else { c.resume() }
+    }
+
+    static let eventsDebug = ProcessInfo.processInfo.environment["LP_EVENTS_DEBUG"] != nil
+    private static func describe(_ r: AVSampleBufferAudioRenderer.Receiver.SuggestedFlushReason) -> String {
+        switch r {
+        case .wasFlushedAutomatically(let t): return String(format: "flushed automatically at %.2f s", t.seconds)
+        case .outputConfigurationChanged: return "output configuration changed"
+        @unknown default: return "\(r)"
+        }
+    }
+
+    // MARK: Audio refill
+    // The audio renderer drops what it has queued when playback moves to another output (headphones, AirPlay), and
+    // asks for a flush when the output's configuration no longer fits the stream. Either way the clock keeps going
+    // and the renderer needs audio from the playhead again (AVSampleBufferAudioRenderer's documented recipe), not the
+    // ~1 s that sits after it. Audio interleaved with video can only be re-read by seeking the demuxer, so that's an
+    // accurate seek to the frame on screen (as for switching audio tracks): a short hitch instead of a second of
+    // silence. A separate audio input re-seeks just its own demuxer while video plays on.
+
+    /// Any thread.
+    private func audioNeedsRefill(_ why: String) {
+        DispatchQueue.main.async { [weak self] in self?.refillAudio(why) }
+    }
+
+    /// Main.
+    private func refillAudio(_ why: String) {
+        // One refill per burst (a route change can report several reasons); a scrub refills everything anyway.
+        guard !audioRefillPending, scrubInFlight == nil, demuxer != nil else { return }
+        audioRefillPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.audioRefillPending = false }
+        NSLog("audio: %@ → refilling from the playhead", why)
+        if audioDemuxer != nil {
+            let t = currentTime
+            queue.async { [self] in refillSeparateAudio(from: t) }
+        } else {
+            performSeek(currentFrameStart() + 1e-4, accurate: true, forward: false, scrub: false)
+        }
+    }
+
+    /// Feed queue: restarts the separate audio input at `t` (the clock and video carry on).
+    private func refillSeparateAudio(from t: Double) {
+        guard let ad = audioDemuxer, !scrubHold else { return }
+        audioTask?.cancel(); audioEvents?.cancel(); audioEvents = nil
+        wakeAudio()
+        audioReceiver.flush()
+        decodedAudio.removeAll(); audioDrained = false; audioNext = nil
+        ad.seek(to: t)
+        audioEOF = false
+        audioCutoff = t
+        lastAudioPTS = t
+        startAudioTask(generation)
     }
 
     /// Feed queue: lets a parked audio task go on.
@@ -829,11 +925,13 @@ final class SampleBufferEngine: PlayerEngine {
 
     /// Feed queue: content PTS of the shown frames handed to the video renderer that aren't due yet.
     private var queuedVideoPTS: [Double] = []
-    /// The old isReadyForMoreMediaData let the renderer hold up to 5 frames ahead of the clock (measured: 0.16 s at
-    /// 30 fps, 0.20 s at 23.976). The receiver's enqueue(_:) waits *after* we've decoded the frame and then queues a
-    /// frame deeper, i.e. up to two more decoded frames (≈ 2 × 15–25 MB at 4K HDR), so we keep the old limit
-    /// ourselves and decode the next frame only when the renderer has room for it.
-    private static let maxQueuedVideoFrames = 5
+    /// How many shown frames may wait in the video renderer ahead of the clock. The receiver keeps more memory per
+    /// queued frame than the old isReadyForMoreMediaData path did, and its enqueue(_:) suspends *after* we've decoded
+    /// the frame (taking frames in pairs), so left to itself it costs 1–2 extra decoded frames (≈ +15–25 MB at 4K
+    /// HDR, +3–5 MB at 1080p, measured in VTDecoderXPCService). Measured: 3 matches the old footprint; 4 is +15 MB
+    /// at 4K; the renderer's own drop counters and on-screen cadence are the same at 3, 5 and the old code (60 fps
+    /// and 4K HDR clips). Frames are decoded only when there's room, so the task rarely holds one while it waits.
+    private static let maxQueuedVideoFrames = 3
 
     /// Feed queue: the next video sample for generation `gen`, ready to enqueue.
     private func produceVideo(_ gen: Int) -> Feed {
@@ -846,7 +944,7 @@ final class SampleBufferEngine: PlayerEngine {
             return .retry(after: rate > 0 ? min(max((first - now) / rate, 0.002), 0.05) : 0.025)
         }
         guard let sb = nextVideo() else {
-            if eof { resumeAudioIfThrottled(gen); checkEnded(gen); return .end }
+            if eof { resumeAudioIfThrottled(gen); checkEnded(gen); return .finished }
             return .retry(after: 0.01)
         }
         let pts = sb.presentationTimeStamp.seconds
@@ -953,12 +1051,12 @@ final class SampleBufferEngine: PlayerEngine {
         wakeAudio()
     }
 
-    /// Feed queue: the next audio sample for generation `gen`, ready to enqueue.
-    private func produceAudio(_ gen: Int) -> Feed {
-        guard gen == generation, !scrubHold else { return .end }
+    /// Feed queue: the next audio sample for generation `gen` (audio task `agen`), ready to enqueue.
+    private func produceAudio(_ gen: Int, _ agen: Int) -> Feed {
+        guard gen == generation, agen == audioGeneration, !scrubHold else { return .end }
         while true {
             if audioMayWait { audioThrottled = true; return .wait }
-            guard let sb = nextAudio() else { return eof || audioEOF ? .end : .retry(after: 0.01) }
+            guard let sb = nextAudio() else { return (audioDemuxer != nil ? audioEOF : eof) ? .finished : .retry(after: 0.01) }
             let pts = sb.presentationTimeStamp.seconds
             if let t = audioCutoff {
                 if pts + sb.duration.seconds.finiteOrZero < t { continue }
