@@ -112,7 +112,7 @@ final class FFDemuxer {
         for i in 0..<Int32(c.pointee.nb_streams) where i != videoIndex && i != audioIndex {
             c.pointee.streams[Int(i)]!.pointee.discard = AVDISCARD_ALL
         }
-        if videoIndex >= 0 { buildVideoFormat() }
+        if videoIndex >= 0 { buildVideoFormat(); tagDolbyVisionProfile5() }
         if !videoOnly, videoIndex >= 0, swVideo == nil, let fd = videoFormat, ProcessInfo.processInfo.environment["LP_LAYER_DECODE"] == nil {
             hwVideo = HWVideoDecoder(format: fd)     // nil (→ the layer decodes) if VideoToolbox can't do it in hardware
         }
@@ -432,6 +432,9 @@ final class FFDemuxer {
         case AV_CODEC_ID_HEVC:
             codecType = kCMVideoCodecType_HEVC
             if extradata.count > 22 && extradata.first == 1, let fd = ParamSets.formatDescription(fromConfig: extradata, hevc: true, extensions: ext) { videoFormat = fd; return }
+            // Some muxers (seen on Dolby Vision profile 5 WEB-DLs) write a bare 23-byte hvcC and send VPS/SPS/PPS
+            // in-band only. VideoToolbox can't open a session without them, so take them from the first keyframe.
+            if extradata.count >= 22 && extradata.first == 1, let fd = inBandHEVCFormat(lengthSize: Int(extradata[21] & 3) + 1, ext: ext) { videoFormat = fd; return }
             if extradata.count > 22 && extradata.first == 1 { atoms["hvcC"] = extradata }
             else { videoNeedsAnnexBConversion = true; videoFormat = parameterSetFormat(extradata, hevc: true, ext: ext); return }
         case AV_CODEC_ID_VP9:
@@ -460,6 +463,68 @@ final class FFDemuxer {
         CMVideoFormatDescriptionCreate(allocator: nil, codecType: codecType, width: par.width, height: par.height,
                                        extensions: ext as CFDictionary, formatDescriptionOut: &fd)
         videoFormat = fd
+    }
+
+    /// Dolby Vision profile 5 has no HDR10/SDR-compatible base layer: decoded as plain HEVC it comes out in
+    /// IPTPQc2 (green/purple). Tagged 'dvh1' with its dvcC record, VideoToolbox applies the RPU reshaping.
+    /// Other profiles keep 'hvc1' (their base layer is HDR10/HLG/SDR and already plays correctly).
+    private func tagDolbyVisionProfile5() {
+        guard let base = videoFormat, CMFormatDescriptionGetMediaSubType(base) == kCMVideoCodecType_HEVC else { return }
+        let par = stream(videoIndex).pointee.codecpar!.pointee
+        guard let sd = (0..<Int(par.nb_coded_side_data)).map({ par.coded_side_data[$0] }).first(where: { $0.type == AV_PKT_DATA_DOVI_CONF }),
+              sd.size >= 8 else { return }
+        // AVDOVIDecoderConfigurationRecord (libavutil/dovi_meta.h, not in our module map): uint8_t fields
+        // version major, minor, profile, level, rpu / el / bl present, bl signal compatibility id, md compression.
+        let r = UnsafeBufferPointer(start: sd.data, count: Int(sd.size))
+        guard r[2] == 5 else { return }
+        var dvcC = [UInt8](repeating: 0, count: 24)
+        dvcC[0] = r[0]; dvcC[1] = r[1]
+        dvcC[2] = (r[2] << 1) | (r[3] >> 5)
+        dvcC[3] = ((r[3] & 0x1f) << 3) | (r[4] << 2) | (r[5] << 1) | r[6]
+        dvcC[4] = (r[7] << 4) | (sd.size > 8 ? (r[8] & 3) << 2 : 0)
+        var ext = (CMFormatDescriptionGetExtensions(base) as? [CFString: Any]) ?? [:]
+        var atoms = (ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Any]) ?? [:]
+        atoms["dvcC"] = Data(dvcC)
+        ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = atoms
+        let dims = CMVideoFormatDescriptionGetDimensions(base)
+        var fd: CMVideoFormatDescription?
+        if CMVideoFormatDescriptionCreate(allocator: nil, codecType: 0x64766831 /* dvh1 */, width: dims.width, height: dims.height,
+                                          extensions: ext as CFDictionary, formatDescriptionOut: &fd) == noErr, let fd { videoFormat = fd }
+    }
+
+    /// Reads video packets up to the first keyframe that carries VPS/SPS/PPS, builds the format from them, then
+    /// rewinds to the start. Only used when the container's hvcC record has no parameter sets.
+    private func inBandHEVCFormat(lengthSize: Int, ext: [CFString: Any]) -> CMVideoFormatDescription? {
+        guard let ctx else { return nil }
+        defer { avformat_seek_file(ctx, -1, Int64.min, 0, 0, 0) }
+        var pkt: UnsafeMutablePointer<AVPacket>? = av_packet_alloc()
+        defer { av_packet_free(&pkt) }
+        guard let pkt else { return nil }
+        for _ in 0..<200 {
+            guard av_read_frame(ctx, pkt) >= 0 else { return nil }
+            defer { av_packet_unref(pkt) }
+            guard pkt.pointee.stream_index == videoIndex, pkt.pointee.flags & AV_PKT_FLAG_KEY != 0, let data = pkt.pointee.data else { continue }
+            let b = UnsafeBufferPointer(start: data, count: Int(pkt.pointee.size))
+            var sets: [Data] = [], p = 0
+            while p + lengthSize <= b.count {
+                var n = 0
+                for i in 0..<lengthSize { n = n << 8 | Int(b[p + i]) }
+                p += lengthSize
+                guard n > 0, p + n <= b.count else { break }
+                if [32, 33, 34].contains((b[p] >> 1) & 0x3f) { sets.append(Data(b[p..<(p + n)])) }
+                p += n
+            }
+            guard !sets.isEmpty else { continue }
+            let ptrs = sets.map { d -> UnsafePointer<UInt8> in
+                let p = UnsafeMutablePointer<UInt8>.allocate(capacity: d.count); d.copyBytes(to: p, count: d.count); return UnsafePointer(p)
+            }
+            defer { ptrs.forEach { UnsafeMutablePointer(mutating: $0).deallocate() } }
+            var fd: CMFormatDescription?
+            let st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: sets.count, parameterSetPointers: ptrs, parameterSetSizes: sets.map(\.count),
+                                                                         nalUnitHeaderLength: Int32(lengthSize), extensions: ext.isEmpty ? nil : ext as CFDictionary, formatDescriptionOut: &fd)
+            return st == noErr ? fd : nil
+        }
+        return nil
     }
 
     /// Build a format description from Annex-B parameter sets (MPEG-TS style extradata).

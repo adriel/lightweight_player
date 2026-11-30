@@ -39,6 +39,7 @@ final class ThumbnailGenerator {
     private var trustIndex = false
     private var session: VTDecompressionSession?
     private var transfer: VTPixelTransferSession?
+    private var scaleOnly: VTPixelTransferSession?     // Dolby Vision profile 5: scale without colour conversion
     private var folder: URL?
     private var folderPixels = 0
     private var onDisk: Set<Int> = []
@@ -134,6 +135,8 @@ final class ThumbnailGenerator {
         session = nil
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
         transfer = nil
+        if let scaleOnly { VTPixelTransferSessionInvalidate(scaleOnly) }
+        scaleOnly = nil
         recent = []
         if Self.debug { NSLog("thumb: released") }
     }
@@ -310,14 +313,37 @@ final class ThumbnailGenerator {
         let scale = Double(maxPixels) / Double(max(shown.width, shown.height, 1))
         let fw = max(2, Int((shown.width * scale / 2).rounded()) * 2), fh = max(2, Int((shown.height * scale / 2).rounded()) * 2)
         let (bw, bh) = rotation % 2 == 1 ? (fh, fw) : (fw, fh)
-        var dst: CVPixelBuffer?
-        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-        guard CVPixelBufferCreate(nil, bw, bh, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst) == kCVReturnSuccess, let dst,
-              VTPixelTransferSessionTransferImage(transfer, from: src, to: dst) == noErr else { return nil }
         var cg: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(dst, options: nil, imageOut: &cg)
+        if let fd = d.videoFormat, CMFormatDescriptionGetMediaSubType(fd) == 0x64766831 /* dvh1: Dolby Vision profile 5 */ {
+            cg = dolbyVisionImage(src, width: bw, height: bh)
+        } else {
+            var dst: CVPixelBuffer?
+            let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+            guard CVPixelBufferCreate(nil, bw, bh, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst) == kCVReturnSuccess, let dst,
+                  VTPixelTransferSessionTransferImage(transfer, from: src, to: dst) == noErr else { return nil }
+            VTCreateCGImageFromCVPixelBuffer(dst, options: nil, imageOut: &cg)
+        }
         guard let cg else { return nil }
         return rotation == 0 ? cg : rotate(cg, quarterTurns: rotation)
+    }
+
+    // MARK: Dolby Vision profile 5
+
+    /// Scales the decoded frame to thumbnail size as a plain copy (no colour conversion: the samples are IPT, not
+    /// Y'CbCr), then converts it with the frame's own RPU (see DolbyVision).
+    private func dolbyVisionImage(_ src: CVPixelBuffer, width w: Int, height h: Int) -> CGImage? {
+        if scaleOnly == nil {
+            var t: VTPixelTransferSession?
+            guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t) == noErr, let t else { return nil }
+            scaleOnly = t
+        }
+        var small: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+        guard let scaleOnly, CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, attrs as CFDictionary, &small) == kCVReturnSuccess,
+              let small, VTPixelTransferSessionTransferImage(scaleOnly, from: src, to: small) == noErr else { return nil }
+        let rpu = (CVBufferCopyAttachment(src, "DolbyVisionRPUData" as CFString, nil) as? Data).flatMap(DolbyVision.parse)
+        if Self.debug { NSLog("thumb: Dolby Vision RPU %@", rpu == nil ? "missing, standard matrices" : "applied") }
+        return DolbyVision.image(from: small, rpu: rpu)
     }
 
     /// Clockwise quarter turns for a display-matrix rotation (counter-clockwise degrees).
