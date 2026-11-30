@@ -76,6 +76,10 @@ import UniformTypeIdentifiers
         p.onClose = { [weak self] c in
             guard let self else { return }
             self.players.removeAll { $0 === c }
+            // Hand the play/pause key to another window that still has a video, if any.
+            if NowPlaying.shared.active == nil, let next = self.players.last(where: { $0.engine != nil }) {
+                NowPlaying.shared.activate(next)
+            }
         }
         players.append(p)
         return p

@@ -211,6 +211,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             }
             pendingResume = nil
             engine.play()
+            NowPlaying.shared.activate(self)
             for w in engine.warnings { playerView.flash("⚠︎ " + w.message); NSLog("warning: %@", w.message) }
             if engine.warnings.isEmpty, !engine.notices.isEmpty {
                 playerView.flash(engine.notices.joined(separator: " · "))
@@ -252,6 +253,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             // Stay on the last frame, paused (like IINA), so the controls come back and Space plays it again.
             engine.pause()
             playerView.controlBar.update(time: engine.duration, duration: engine.duration, playing: false, buffered: engine.bufferedFractions)
+            publishNowPlaying(force: true)
             showControls()
         }
     }
@@ -465,6 +467,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         pip = nil
         engine?.close()
         engine = nil
+        NowPlaying.shared.resign(self)
         stopThumbnails()
         playerView.setVideoView(nil)
         playerView.showSubtitle(nil)
@@ -496,6 +499,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         if controlsVisible && tickCount % 2 == 0 {
             playerView.controlBar.update(time: now, duration: engine.duration, playing: engine.isPlaying, buffered: engine.bufferedFractions)
         }
+        if tickCount % 5 == 0 { publishNowPlaying() }
         if Date().timeIntervalSince(lastResumeSave) > 15 { saveResumePosition() }
     }
 
@@ -663,9 +667,41 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             // At the end: start again from the beginning.
             if engine.duration > 0, engine.currentTime >= engine.duration - 0.25 { engine.seek(to: 0, accurate: true) }
             engine.play()
+            NowPlaying.shared.activate(self)
         }
         playerView.controlBar.update(time: engine.currentTime, duration: engine.duration, playing: engine.isPlaying, buffered: engine.bufferedFractions)
+        publishNowPlaying(force: true)
         showControls()
+    }
+
+    // MARK: Now Playing (keyboard play/pause key, Control Center, headphone buttons)
+
+    func publishNowPlaying(force: Bool = false) {
+        guard let engine else { return }
+        NowPlaying.shared.update(from: self, title: fullTitle, time: engine.currentTime, duration: engine.duration,
+                                 playing: engine.isPlaying, live: isLive, force: force)
+    }
+
+    /// nil toggles.
+    func remoteSetPlaying(_ play: Bool?) -> Bool {
+        guard let engine else { return false }
+        if play.map({ $0 != engine.isPlaying }) ?? true { togglePlay() }
+        return true
+    }
+
+    func remoteSkip(_ seconds: Double) -> Bool {
+        guard engine != nil, !isLive else { return false }
+        skip(seconds)
+        publishNowPlaying(force: true)
+        return true
+    }
+
+    func remoteSeek(to t: Double) -> Bool {
+        guard let engine, !isLive, engine.duration > 0 else { return false }
+        engine.seek(to: min(max(0, t), engine.duration - 0.5), accurate: settings.accurateSeek)
+        NowPlaying.shared.update(from: self, title: fullTitle, time: t, duration: engine.duration,
+                                 playing: engine.isPlaying, live: false, force: true)
+        return true
     }
 
     // MARK: ControlBarDelegate
@@ -1284,6 +1320,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func windowDidBecomeKey(_ notification: Notification) {
         if settings.colorOwner !== self { claimColorSliders() }
         if let engine { settings.nowPlayingHDR = engine.isHDRVideo; settings.nowPlayingLooks = engine.looks }
+        if engine != nil { NowPlaying.shared.activate(self) }
     }
 
     func windowWillClose(_ notification: Notification) {
