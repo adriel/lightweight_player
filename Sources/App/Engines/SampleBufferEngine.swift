@@ -182,6 +182,10 @@ final class SampleBufferEngine: PlayerEngine {
                 DispatchQueue.main.async {
                     self.isHDRVideo = hdr || hdrName != nil
                     self.sdrMode = sdr; self.canToneMap = d.canToneMap
+                    // HDR the app can't tone-map itself (Dolby Vision profile 5: the RPU is only applied on the
+                    // way to the screen): the display layer tone-maps it instead.
+                    self.layerToneMap = !d.canToneMap && hdrName != nil
+                    if self.layerToneMap { self.applyLayerDynamicRange(Settings.shared.hdrEnabled) }
                     self.hdrFormat = hdrName; self.videoDecoding = decoding; self.audioDecoding = audioDec
                     self.audioTracks = tracks; self.chapters = chapters
                     self.selectedAudioTrack = audioIdx >= 0 ? audioIdx : nil
@@ -327,6 +331,21 @@ final class SampleBufferEngine: PlayerEngine {
     private var fade: HDRFade?                 // feed queue: the overlay also gets frames (in the old look)
     private var sdrMode = false                // main: the current setting
     private var canToneMap = false
+    private var layerToneMap = false           // main: HDR off is done by the display layer (see open)
+
+    private var layerDynamicRangeDefaults: [ObjectIdentifier: CALayer.DynamicRange] = [:]
+
+    /// HDR off: standard dynamic range on the display layer and the sublayers it draws the video in (the setting
+    /// only affects the layer it's set on; the display layer itself defaults to high). HDR on: their own defaults.
+    private func applyLayerDynamicRange(_ hdr: Bool) {
+        func walk(_ l: CALayer) {
+            let id = ObjectIdentifier(l)
+            if layerDynamicRangeDefaults[id] == nil { layerDynamicRangeDefaults[id] = l.preferredDynamicRange }
+            l.preferredDynamicRange = hdr ? layerDynamicRangeDefaults[id]! : .standard
+            l.sublayers?.forEach(walk)
+        }
+        walk(displayLayer)
+    }
     private var fadeMain: HDRFade?             // main
     private static let fadeDuration = 0.4
 
@@ -357,6 +376,7 @@ final class SampleBufferEngine: PlayerEngine {
 
     func setHDR(_ on: Bool) {
         if Self.fadeDebug { NSLog("setHDR %d canToneMap %d sdrMode %d playing %d", on ? 1 : 0, canToneMap ? 1 : 0, sdrMode ? 1 : 0, wantsPlay ? 1 : 0) }
+        if layerToneMap { applyLayerDynamicRange(on); return }
         guard canToneMap, sdrMode == on else { return }
         let newSDR = !on, oldSDR = sdrMode
         endFade()
@@ -960,7 +980,7 @@ final class SampleBufferEngine: PlayerEngine {
             firstFrameSignaled = true
             DispatchQueue.main.async { self.seekShown(gen); self.stillFadeShown(gen) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.onEvent?(.firstFrame) }
-            DispatchQueue.main.async { self.hasShownFirstFrame = true }
+            DispatchQueue.main.async { self.hasShownFirstFrame = true; if self.layerToneMap { self.applyLayerDynamicRange(Settings.shared.hdrEnabled) } }
             if scrubHold { return .sample(out, last: true) }
         }
         resumeAudioIfThrottled(gen)
