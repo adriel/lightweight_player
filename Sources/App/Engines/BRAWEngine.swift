@@ -22,6 +22,14 @@ final class BRAWEngine: PlayerEngine {
     private let audioRenderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let queue = DispatchQueue(label: "engine.braw.feed", qos: .userInitiated)
+    // Samples go in through receivers (one per renderer, from the synchronizer), with enqueueImmediately from the feed
+    // queue: the engine paces both itself (video: frames decoded ahead, leadFrames; audio: 2 s ahead of the clock),
+    // as it did before, so nothing waits on the renderers.
+    private let videoReceiver: AVSampleBufferVideoRenderer.Receiver
+    private var audioReceiver: AVSampleBufferAudioRenderer.Receiver?   // queue; set in open() when the clip has audio
+    private var audioGeneration = 0                                    // queue: bumped to end the audio feed chain
+    private var audioRefillPending = false                             // queue
+    private var videoFailed = false                                    // main
 
     // Clip facts (set once in open()).
     private var clip: LPBrawClip?
@@ -59,7 +67,7 @@ final class BRAWEngine: PlayerEngine {
         displayLayer.backgroundColor = NSColor.black.cgColor
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         view = LayerHostView(hosted: displayLayer)
-        synchronizer.addRenderer(displayLayer)
+        videoReceiver = synchronizer.sampleBufferReceiver(adding: displayLayer.sampleBufferRenderer)
     }
 
     var currentTime: Double { synchronizer.currentTime().seconds.finiteOrZero }
@@ -126,7 +134,7 @@ final class BRAWEngine: PlayerEngine {
                     mChannelsPerFrame: UInt32(audioChannels), mBitsPerChannel: 32, mReserved: 0)
                 CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0,
                                                magicCookie: nil, extensions: nil, formatDescriptionOut: &audioFormat)
-                if audioFormat != nil { synchronizer.addRenderer(audioRenderer) }
+                if audioFormat != nil { audioReceiver = synchronizer.sampleBufferReceiver(adding: audioRenderer) }
             }
             let info = makeMediaInfo(c, url: url)
             let decoding = VideoDecodingInfo(hardware: c.usesGPU, codec: "Blackmagic RAW",
@@ -296,8 +304,8 @@ final class BRAWEngine: PlayerEngine {
         generation += 1
         let gen = generation
         synchronizer.setRate(0, time: CMTime(seconds: t, preferredTimescale: 90000))
-        videoRenderer.flush()
-        audioRenderer.flush()
+        videoReceiver.flush()
+        audioReceiver?.flush()
         ready.removeAll()
         failed.removeAll()
         skipTimes.removeAll()
@@ -309,9 +317,7 @@ final class BRAWEngine: PlayerEngine {
         firstFrameSignaled = false
         // The clock starts when the first frame is in the layer (the first decode after opening includes the
         // GPU pipeline's warm-up), so playback never begins by skipping frames.
-        if audioFormat != nil {
-            audioRenderer.requestMediaDataWhenReady(on: queue) { [weak self] in self?.feedAudio(gen) }
-        }
+        startAudio()
         pump(gen)
     }
 
@@ -325,9 +331,8 @@ final class BRAWEngine: PlayerEngine {
         guard gen == generation, let clip else { return }
         if Self.debug && Date().timeIntervalSince(lastDebugLog) > 1 {
             lastDebugLog = Date()
-            NSLog("braw: clock %.2f rate %.0f decode %lld enqueue %lld inFlight %d ready %d audio %.2f layer ready %d status %d",
-                  currentTime, synchronizer.rate, nextDecode, nextEnqueue, inFlight, ready.count, Double(audioPos) / Double(max(1, audioRate)),
-                  videoRenderer.isReadyForMoreMediaData ? 1 : 0, videoRenderer.status.rawValue)
+            NSLog("braw: clock %.2f rate %.0f decode %lld enqueue %lld inFlight %d ready %d audio %.2f",
+                  currentTime, synchronizer.rate, nextDecode, nextEnqueue, inFlight, ready.count, Double(audioPos) / Double(max(1, audioRate)))
         }
         let playing = synchronizer.rate != 0
         let clockFrame = Int64((currentTime * fps + 1e-3).rounded(.down))
@@ -373,7 +378,12 @@ final class BRAWEngine: PlayerEngine {
             let index = nextEnqueue
             nextEnqueue += 1
             guard let sb = sampleBuffer(pb, index: index) else { continue }
-            videoRenderer.enqueue(sb)
+            switch videoReceiver.enqueueImmediately(CMReadySampleBuffer(unsafeBuffer: sb)) {
+            case .enqueued, .cancelledDueToFlush: break
+            case .enqueuedWithDecodeFailures(let errors): reportVideoFailure(errors.first)
+            case .cancelledDueToFlushRequiredToResume(let e), .cancelledDueToError(let e): reportVideoFailure(e)
+            @unknown default: break
+            }
             lastEnqueuedPTS = Double(index) / fps
             if !firstFrameSignaled {
                 firstFrameSignaled = true
@@ -417,12 +427,23 @@ final class BRAWEngine: PlayerEngine {
 
     // MARK: Audio feeding
 
-    private func feedAudio(_ gen: Int) {
-        guard gen == generation, let clip, let audioFormat else { return }
+    /// Queue. Feeds clip audio from `audioPos` as a new chain (bumping audioGeneration ends any older one).
+    private func startAudio() {
+        guard audioReceiver != nil else { return }
+        audioGeneration += 1
+        feedAudio(audioGeneration)
+    }
+
+    /// Queue. Reads clip audio up to 2 s ahead of the clock and hands it to the renderer, then looks again in 0.25 s.
+    /// The lead is ours to pace (the old isReadyForMoreMediaData path held ~1.8 s; this holds 2 s, ~80 KB more of
+    /// Float32 stereo), so chunks go in with enqueueImmediately in one burst. Reading them one per enqueue(_:) round trip from a Task interleaves them with
+    /// the SDK's frame reads, and on high-bitrate clips from an external SSD each read then took ~25–70% longer and
+    /// audio fell behind the clock (measured).
+    private func feedAudio(_ agen: Int) {
+        guard agen == audioGeneration, let clip, let audioFormat, let audioReceiver else { return }
         let chunk = max(1024, audioRate / 10)
-        while audioRenderer.isReadyForMoreMediaData && !audioDone {
-            // Keep the audio's lead modest; it only needs to cover the renderer's own buffering.
-            if Double(audioPos) / Double(audioRate) > currentTime + 2 { break }
+        // Keep the audio's lead modest; it only needs to cover the renderer's own buffering.
+        while !audioDone && Double(audioPos) / Double(audioRate) <= currentTime + 2 {
             let count = Int(min(Int64(chunk), max(0, Int64(clip.audioSampleCount) - audioPos)))
             guard count > 0 else { audioDone = true; break }
             let bytes = count * audioChannels * 4
@@ -438,17 +459,48 @@ final class BRAWEngine: PlayerEngine {
             CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: audioFormat,
                                                                  sampleCount: got, presentationTimeStamp: pts,
                                                                  packetDescriptions: nil, sampleBufferOut: &sb)
-            if let sb { audioRenderer.enqueue(sb) }
-        }
-        if audioDone {
-            audioRenderer.stopRequestingMediaData()
-        } else if audioRenderer.isReadyForMoreMediaData {
-            // Held back by the lead limit: stop being called while ready, ask again shortly.
-            audioRenderer.stopRequestingMediaData()
-            queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self, gen == self.generation else { return }
-                self.audioRenderer.requestMediaDataWhenReady(on: self.queue) { [weak self] in self?.feedAudio(gen) }
+            guard let sb else { continue }
+            switch audioReceiver.enqueueImmediately(CMReadySampleBuffer(unsafeBuffer: sb)) {
+            case .enqueued, .cancelledDueToFlush: break
+            case .enqueuedWithSuggestedFlush(let reasons):
+                if refillAudio(reasons.map(Self.describe).joined(separator: ", ")) { return }
+            case .cancelledDueToError(let e): NSLog("braw: audio renderer failed: %@", "\(e)"); return
+            @unknown default: break
             }
+        }
+        guard !audioDone else { return }
+        queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.feedAudio(agen) }
+    }
+
+    /// Queue. The audio renderer dropped what it had queued (playback moved to another output) or wants a flush (the
+    /// output's format changed); the clock keeps going, so it needs audio from the playhead again. Clip audio is read
+    /// by position, so only the audio is refilled and video plays on. One refill per burst; returns whether it did.
+    private func refillAudio(_ why: String) -> Bool {
+        guard !audioRefillPending else { return false }
+        audioRefillPending = true
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.audioRefillPending = false }
+        NSLog("braw: audio %@ → refilling from the playhead", why)
+        audioReceiver?.flush()
+        audioPos = max(0, Int64(currentTime * Double(audioRate)))
+        audioDone = false
+        startAudio()
+        return true
+    }
+
+    private static func describe(_ r: AVSampleBufferAudioRenderer.Receiver.SuggestedFlushReason) -> String {
+        switch r {
+        case .wasFlushedAutomatically(let t): return String(format: "flushed automatically at %.2f s", t.seconds)
+        case .outputConfigurationChanged: return "output configuration changed"
+        @unknown default: return "\(r)"
+        }
+    }
+
+    /// Any thread. BRAW frames arrive already decoded, so this means the renderer itself has failed.
+    private func reportVideoFailure(_ error: (any Error)?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.videoFailed else { return }
+            self.videoFailed = true
+            self.onEvent?(.failed("video renderer failed: \(String(describing: error))"))
         }
     }
 
@@ -477,11 +529,11 @@ final class BRAWEngine: PlayerEngine {
     func close() {
         let c: LPBrawClip? = queue.sync {
             generation += 1
-            videoRenderer.stopRequestingMediaData()
-            audioRenderer.stopRequestingMediaData()
+            audioGeneration += 1                // ends the audio feed chain
             synchronizer.rate = 0
-            videoRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
-            audioRenderer.flush()
+            let v = videoReceiver
+            Task.detached { await v.flush(removingDisplayedImage: true) }
+            audioReceiver?.flush()
             ready.removeAll()
             let c = clip
             clip = nil
