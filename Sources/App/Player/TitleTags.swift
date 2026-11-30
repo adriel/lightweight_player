@@ -13,6 +13,8 @@ final class TitleTagsModel: ObservableObject {
     @Published var edrHeadroom: Double = 1
     @Published var crop: String?             // e.g. "1920×800 — letterbox removed"
     @Published var hovering = false          // a tag or its panel is under the pointer
+    @Published var openTag: String?          // the one tag whose panel is showing
+    var pointerInPanel = false               // the pointer is inside the open panel
     var onRemoveCrop: (() -> Void)?
     var onCropSettings: (() -> Void)?
 }
@@ -74,21 +76,36 @@ private struct InfoTag<Extra: View>: View {
     @ViewBuilder var extra: () -> Extra
     @State private var overTag = false
     @State private var overPanel = false
-    @State private var shown = false
     @State private var closeWork: DispatchWorkItem?
+    @State private var openWork: DispatchWorkItem?
 
     init(model: TitleTagsModel, text: String, icon: String, tint: Color, title: String, rows: [(String, String)],
          @ViewBuilder extra: @escaping () -> Extra = { EmptyView() }) {
         self.model = model; self.text = text; self.icon = icon; self.tint = tint; self.title = title; self.rows = rows; self.extra = extra
     }
 
+    private var id: String { icon + title }
+    private var shown: Bool { model.openTag == id }
+    private var shownBinding: Binding<Bool> {
+        Binding(get: { model.openTag == id }, set: { if !$0 && model.openTag == id { model.openTag = nil } })
+    }
+
     private func update() {
-        closeWork?.cancel()
+        closeWork?.cancel(); openWork?.cancel()
         let want = overTag || overPanel
-        model.hovering = want
-        if want { shown = true; return }
+        model.hovering = want || model.pointerInPanel
+        if overPanel { model.openTag = id; return }
+        if overTag {
+            if model.openTag == nil || model.openTag == id { model.openTag = id; return }
+            // Another tag's panel is open: the pointer may just be crossing this tag on its way into that panel,
+            // so only switch over if it rests here.
+            let w = DispatchWorkItem { if overTag && !model.pointerInPanel { model.openTag = id } }
+            openWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+            return
+        }
         // Short grace period so the pointer can travel from the tag into the panel.
-        let w = DispatchWorkItem { if !overTag && !overPanel { shown = false } }
+        let w = DispatchWorkItem { if !overTag && !overPanel && model.openTag == id { model.openTag = nil } }
         closeWork = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
     }
@@ -105,7 +122,7 @@ private struct InfoTag<Extra: View>: View {
         .fixedSize()
         .contentShape(Rectangle())
         .onHover { overTag = $0; update() }
-        .popover(isPresented: $shown, arrowEdge: .bottom) {
+        .popover(isPresented: shownBinding, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 8) {
                 Label(title, systemImage: icon).font(.headline).foregroundStyle(tint)
                 // Fixed label column; values get all the remaining width and only wrap when they're really long.
@@ -122,7 +139,7 @@ private struct InfoTag<Extra: View>: View {
             }
             .padding(14)
             .frame(width: 300, alignment: .leading)
-            .onHover { overPanel = $0; update() }
+            .onHover { overPanel = $0; model.pointerInPanel = $0; update() }
         }
     }
 }
