@@ -169,6 +169,8 @@ final class ControlBar: NSView {
 
     func setSubtitlesActive(_ on: Bool) { subButton.setSymbol(on ? "captions.bubble.fill" : "captions.bubble", size: 13) }
     func setPiPAvailable(_ on: Bool) { pipButton.isEnabled = on; pipButton.alphaValue = on ? 1 : 0.4 }
+    /// Quick Look preview: no subtitles, settings sidebar or Picture in Picture, so their buttons go.
+    func hideTools() { [subButton, adjustButton, pipButton].forEach { $0?.isHidden = true } }
 
     private func updateVolumeIcon(_ v: Double) {
         let name = v <= 0.001 ? "speaker.slash.fill" : v < 0.34 ? "speaker.wave.1.fill" : v < 0.67 ? "speaker.wave.2.fill" : "speaker.wave.3.fill"

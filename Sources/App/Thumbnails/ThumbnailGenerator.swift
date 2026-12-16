@@ -48,9 +48,13 @@ final class ThumbnailGenerator {
     private var useCount = 0
     private static let debug = ProcessInfo.processInfo.environment["LP_THUMB_DEBUG"] != nil
 
-    init(url: URL, applyRotation: Bool) {
+    /// Off: thumbnails are only kept in RAM (Quick Look's thumbnail extension; Finder caches them itself).
+    private let cacheOnDisk: Bool
+
+    init(url: URL, applyRotation: Bool, cacheOnDisk: Bool = true) {
         self.url = url
         self.applyRotation = applyRotation
+        self.cacheOnDisk = cacheOnDisk
         observer = NotificationCenter.default.addObserver(forName: ThumbnailCache.didClear, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.lock.lock(); self.cacheCleared = true; self.lock.unlock()
@@ -401,7 +405,7 @@ final class ThumbnailGenerator {
     }
 
     private func save(_ image: CGImage, _ key: Int) {
-        guard let folder else { return }
+        guard cacheOnDisk, let folder else { return }
         let file = folder.appendingPathComponent("\(key).jpg")
         func write() -> Bool {
             guard let dest = CGImageDestinationCreateWithURL(file as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return false }
