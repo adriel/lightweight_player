@@ -38,7 +38,7 @@ struct TitleTagsView: View {
                         title: "Playback engine", rows: [
                             ("Engine", e.name),
                             ("Pipeline", e.detail),
-                            ("Used for", e.name == "FFmpeg" ? "MKV, WebM, TS, network streams and fragmented MP4" : e.name == "Blackmagic RAW" ? "Blackmagic RAW (.braw) clips" : "Local MP4, M4V and MOV files, HLS (YouTube, Twitch)"),
+                            ("Used for", e.name == "FFmpeg" ? "MKV, WebM, TS, network streams and fragmented MP4" : e.name == "Blackmagic RAW" ? "Blackmagic RAW (.braw) clips" : e.name == "Magic Lantern" ? "Magic Lantern raw video (.mlv) clips" : "Local MP4, M4V and MOV files, HLS (YouTube, Twitch)"),
                         ])
             }
             if let d = model.decoding {

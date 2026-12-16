@@ -127,7 +127,7 @@ import UniformTypeIdentifiers
 
     @objc func openDocument(_ sender: Any?) {
         let p = NSOpenPanel()
-        p.allowedContentTypes = [.movie, .audiovisualContent, .video, .audio] + ["mkv", "webm", "ts", "m2ts", "avi", "flv", "ogv", "braw"].compactMap { UTType(filenameExtension: $0) }
+        p.allowedContentTypes = [.movie, .audiovisualContent, .video, .audio] + ["mkv", "webm", "ts", "m2ts", "avi", "flv", "ogv", "braw", "mlv"].compactMap { UTType(filenameExtension: $0) }
         p.allowsMultipleSelection = false
         if p.runModal() == .OK, let u = p.url { openURLs([u]) }
     }

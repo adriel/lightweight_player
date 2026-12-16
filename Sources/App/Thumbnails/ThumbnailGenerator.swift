@@ -131,6 +131,8 @@ final class ThumbnailGenerator {
         demuxer = nil
         braw?.close()
         braw = nil
+        mlv?.trim()
+        mlv = nil
         if let session { VTDecompressionSessionInvalidate(session) }
         session = nil
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
@@ -145,6 +147,7 @@ final class ThumbnailGenerator {
         if isBRAW && brawLook != folderLook { lock.lock(); folder = nil; lock.unlock() }
         if folderPixels != maxPixels || folder == nil { setFolder(maxPixels) }
         if isBRAW { return brawThumbnail(at: time, maxPixels: maxPixels) }
+        if isMLV { return mlvThumbnail(at: time, maxPixels: maxPixels) }
         guard let d = openDemuxer() else { return nil }
         let st = d.stream(d.videoIndex)
         let tb = av_q2d(st.pointee.time_base)
@@ -198,6 +201,32 @@ final class ThumbnailGenerator {
             if Int(max(out.width, out.height)) >= maxPixels { break }
         }
         guard let frame = c.copyFrame(index, scale: scale), let image = renderScaled(frame, maxPixels: maxPixels) else { return nil }
+        remember(key, image)
+        save(image, key)
+        return (image, key)
+    }
+
+    // MARK: Magic Lantern raw (no FFmpeg decoder used): every frame is intra, developed half size on the GPU.
+
+    private var isMLV: Bool { url.isFileURL && url.pathExtension.lowercased() == "mlv" }
+    private var mlv: MLVDeveloper?
+
+    private func mlvThumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
+        if mlv == nil {
+            guard !openFailed else { return nil }
+            mlv = try? MLVDeveloper(clip: MLVClip(path: url.path))
+            if mlv == nil { openFailed = true; return nil }
+        }
+        guard let d = mlv, d.clip.frameRate > 0 else { return nil }
+        let c = d.clip
+        // Snap to a 10th of a second's worth of frames so nearby hover positions share a thumbnail.
+        let step = max(1, Int((c.frameRate / 10).rounded()))
+        let index = min(c.frameCount - 1, Int(max(0, time) * c.frameRate) / step * step)
+        let key = Int((Double(index) / c.frameRate * 1000).rounded())
+        if let hit = cached(key) { return (hit, key) }
+        let halfSize = d.outputSize(half: true)
+        let half = Int(max(halfSize.width, halfSize.height)) >= maxPixels
+        guard let frame = d.frame(index, half: half), let image = renderScaled(frame, maxPixels: maxPixels) else { return nil }
         remember(key, image)
         save(image, key)
         return (image, key)

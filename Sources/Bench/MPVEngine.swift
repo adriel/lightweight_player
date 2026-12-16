@@ -204,6 +204,7 @@ func makeEngine(_ kind: EngineKind) -> PlayerEngine {
     case .sampleBuffer: SampleBufferEngine()
     case .mpv: MPVEngine()
     case .braw: BRAWEngine()
+    case .mlv: MLVEngine()
     }
 }
 
