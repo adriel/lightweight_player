@@ -37,6 +37,13 @@ final class Settings: ObservableObject, @unchecked Sendable {
     @Published var gamma: Double = 1        // 0.5 ... 2.0
     @Published var contrast: Double = 1     // 0.5 ... 1.5
 
+    /// White balance of the frontmost player's raw video (Magic Lantern), bound to the sidebar; saved per file like
+    /// the colour adjustments. Tint: -1 green … +1 magenta.
+    @Published var wbKelvin: Double = 5500
+    @Published var wbTint: Double = 0
+    /// The white balance the frontmost player's video was shot with; nil = not raw (the control is hidden).
+    @Published var nowPlayingAsShotKelvin: Double?
+
     /// Show HDR video (HDR10/HLG/Dolby Vision base layer) with extended dynamic range. Off: tone-mapped to SDR.
     @Published var hdrEnabled: Bool { didSet { d.set(hdrEnabled, forKey: "hdrEnabled") } }
     /// Floating control bar position (IINA-style, draggable): bar centre's horizontal offset from the window centre
@@ -165,6 +172,19 @@ final class Settings: ObservableObject, @unchecked Sendable {
         dict[key] = neutral ? nil : [v.brightness, v.contrast, v.gamma]
         if dict.count > 500 { dict = Dictionary(uniqueKeysWithValues: dict.suffix(400).map { ($0.key, $0.value) }) }
         d.set(dict, forKey: "colorAdjustments")
+    }
+
+    /// Raw white balance chosen for a file (nil = as shot).
+    func whiteBalance(for key: String) -> (kelvin: Double, tint: Double)? {
+        guard let a = d.dictionary(forKey: "whiteBalances")?[key] as? [Double], a.count == 2 else { return nil }
+        return (a[0], a[1])
+    }
+
+    func setWhiteBalance(_ v: (kelvin: Double, tint: Double)?, for key: String) {
+        var dict = d.dictionary(forKey: "whiteBalances") ?? [:]
+        dict[key] = v.map { [$0.kelvin, $0.tint] }
+        if dict.count > 500 { dict = Dictionary(uniqueKeysWithValues: dict.suffix(400).map { ($0.key, $0.value) }) }
+        d.set(dict, forKey: "whiteBalances")
     }
 
     /// Which player the colour sliders currently belong to.

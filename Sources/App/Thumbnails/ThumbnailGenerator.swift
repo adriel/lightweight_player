@@ -48,9 +48,13 @@ final class ThumbnailGenerator {
     private var useCount = 0
     private static let debug = ProcessInfo.processInfo.environment["LP_THUMB_DEBUG"] != nil
 
-    init(url: URL, applyRotation: Bool) {
+    /// Off: thumbnails are only kept in RAM (Quick Look's thumbnail extension; Finder caches them itself).
+    private let cacheOnDisk: Bool
+
+    init(url: URL, applyRotation: Bool, cacheOnDisk: Bool = true) {
         self.url = url
         self.applyRotation = applyRotation
+        self.cacheOnDisk = cacheOnDisk
         observer = NotificationCenter.default.addObserver(forName: ThumbnailCache.didClear, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.lock.lock(); self.cacheCleared = true; self.lock.unlock()
@@ -80,6 +84,19 @@ final class ThumbnailGenerator {
     }
     private var _brawLook = "lut"
     private var folderLook = "lut"
+
+    /// MLV only: white balance thumbnails are developed with (nil = as shot). Main thread; next request.
+    var rawWhiteBalance: (kelvin: Double, tint: Double)? {
+        get { lock.lock(); defer { lock.unlock() }; return _rawWB }
+        set { lock.lock(); _rawWB = newValue; lastKey = nil; lock.unlock() }
+    }
+    private var _rawWB: (kelvin: Double, tint: Double)?
+    private var folderWB = ""
+    /// Cache-folder variant for the white balance ("" = as shot).
+    private var wbVariant: String {
+        guard isMLV, let wb = rawWhiteBalance else { return "" }
+        return "wb\(Int(wb.kelvin.rounded()))t\(Int((wb.tint * 100).rounded()))"
+    }
 
     /// The next delivery is sent even if it's the same keyframe as the last one (the preview was hidden).
     func forgetLastDelivered() { lock.lock(); lastKey = nil; lock.unlock() }
@@ -131,6 +148,8 @@ final class ThumbnailGenerator {
         demuxer = nil
         braw?.close()
         braw = nil
+        mlv?.trim()
+        mlv = nil
         if let session { VTDecompressionSessionInvalidate(session) }
         session = nil
         if let transfer { VTPixelTransferSessionInvalidate(transfer) }
@@ -143,8 +162,10 @@ final class ThumbnailGenerator {
 
     private func thumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
         if isBRAW && brawLook != folderLook { lock.lock(); folder = nil; lock.unlock() }
+        if isMLV && wbVariant != folderWB { lock.lock(); folder = nil; lock.unlock() }
         if folderPixels != maxPixels || folder == nil { setFolder(maxPixels) }
         if isBRAW { return brawThumbnail(at: time, maxPixels: maxPixels) }
+        if isMLV { return mlvThumbnail(at: time, maxPixels: maxPixels) }
         guard let d = openDemuxer() else { return nil }
         let st = d.stream(d.videoIndex)
         let tb = av_q2d(st.pointee.time_base)
@@ -198,6 +219,34 @@ final class ThumbnailGenerator {
             if Int(max(out.width, out.height)) >= maxPixels { break }
         }
         guard let frame = c.copyFrame(index, scale: scale), let image = renderScaled(frame, maxPixels: maxPixels) else { return nil }
+        remember(key, image)
+        save(image, key)
+        return (image, key)
+    }
+
+    // MARK: Magic Lantern raw (no FFmpeg decoder used): every frame is intra, developed half size on the GPU.
+
+    private var isMLV: Bool { url.isFileURL && url.pathExtension.lowercased() == "mlv" }
+    private var mlv: MLVDeveloper?
+
+    private func mlvThumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
+        if mlv == nil {
+            guard !openFailed else { return nil }
+            mlv = try? MLVDeveloper(clip: MLVClip(path: url.path))
+            if mlv == nil { openFailed = true; return nil }
+        }
+        guard let d = mlv, d.clip.frameRate > 0 else { return nil }
+        let wb = rawWhiteBalance ?? (d.asShotKelvin, 0)
+        d.setWhiteBalance(kelvin: wb.kelvin, tint: wb.tint)
+        let c = d.clip
+        // Snap to a 10th of a second's worth of frames so nearby hover positions share a thumbnail.
+        let step = max(1, Int((c.frameRate / 10).rounded()))
+        let index = min(c.frameCount - 1, Int(max(0, time) * c.frameRate) / step * step)
+        let key = Int((Double(index) / c.frameRate * 1000).rounded())
+        if let hit = cached(key) { return (hit, key) }
+        let halfSize = d.outputSize(half: true)
+        let half = Int(max(halfSize.width, halfSize.height)) >= maxPixels
+        guard let frame = d.frame(index, half: half), let image = renderScaled(frame, maxPixels: maxPixels) else { return nil }
         remember(key, image)
         save(image, key)
         return (image, key)
@@ -368,7 +417,8 @@ final class ThumbnailGenerator {
 
     private func setFolder(_ maxPixels: Int) {
         folderLook = brawLook
-        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels, variant: isBRAW && folderLook != "lut" ? folderLook : "")
+        folderWB = wbVariant
+        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels, variant: isBRAW && folderLook != "lut" ? folderLook : folderWB)
         lock.lock(); folder = f; lock.unlock()
         folderPixels = maxPixels
         recent = []
@@ -401,7 +451,7 @@ final class ThumbnailGenerator {
     }
 
     private func save(_ image: CGImage, _ key: Int) {
-        guard let folder else { return }
+        guard cacheOnDisk, let folder else { return }
         let file = folder.appendingPathComponent("\(key).jpg")
         func write() -> Bool {
             guard let dest = CGImageDestinationCreateWithURL(file as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return false }

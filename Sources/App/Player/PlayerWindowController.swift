@@ -97,6 +97,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         let name = Self.isRTSP(url) ? Self.cameraTitle(url) : url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
         PlaybackHistory.shared.didOpen(url, key: resumeKey(url), name: name)
         color = settings.colorAdjustment(for: resumeKey(url)) ?? (0, 1, 1)
+        whiteBalance = nil
         claimColorSliders()
         fullTitle = url.isFileURL ? url.lastPathComponent : Self.isRTSP(url) ? name : (url.lastPathComponent.removingPercentEncoding ?? url.absoluteString)
         fitTitle()
@@ -202,6 +203,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             engine.setHDR(settings.hdrEnabled)
             settings.nowPlayingHDR = engine.isHDRVideo
             settings.nowPlayingLooks = engine.looks
+            setUpWhiteBalance()
             updateChapterMarkers()
             updateTitleTags()
             if enterFullScreenWhenReady { enterFullScreenWhenReady = false; if !isFullScreen { toggleFullScreen() } }
@@ -763,6 +765,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             self.playerView.showThumbnail(image, at: f, points: CGFloat(self.settings.thumbnailSize))
         }
         gen.brawLook = settings.brawLook
+        gen.rawWhiteBalance = whiteBalance
         thumbnails = gen
     }
 
@@ -1162,6 +1165,8 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
             s.$brightness.sink { [weak self] _ in DispatchQueue.main.async { self?.colorSettingChanged() } },
             s.$gamma.sink { [weak self] _ in DispatchQueue.main.async { self?.colorSettingChanged() } },
             s.$contrast.sink { [weak self] _ in DispatchQueue.main.async { self?.colorSettingChanged() } },
+            s.$wbKelvin.sink { [weak self] _ in DispatchQueue.main.async { self?.whiteBalanceSettingChanged() } },
+            s.$wbTint.sink { [weak self] _ in DispatchQueue.main.async { self?.whiteBalanceSettingChanged() } },
             s.$subtitleFontSize.sink { [weak self] v in self?.playerView.subtitleScale = v },
             s.$autoCrop.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.autoCropChanged() } },
             s.$brawLook.dropFirst().sink { [weak self] v in
@@ -1194,7 +1199,37 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
         settings.colorOwner = self
         loadingColor = true
         settings.brightness = color.brightness; settings.contrast = color.contrast; settings.gamma = color.gamma
+        let shot = engine?.asShotWhiteBalance
+        settings.nowPlayingAsShotKelvin = shot
+        if let shot { settings.wbKelvin = whiteBalance?.kelvin ?? shot; settings.wbTint = whiteBalance?.tint ?? 0 }
         loadingColor = false
+    }
+
+    // Raw white balance (Magic Lantern): per file, nil = as shot. Shares the sidebar ownership of the colour sliders.
+    private var whiteBalance: (kelvin: Double, tint: Double)?
+
+    /// Engine ready: apply this file's saved white balance and show the control if the video is raw.
+    private func setUpWhiteBalance() {
+        guard let e = engine, e.asShotWhiteBalance != nil, let u = currentURL else {
+            if settings.colorOwner === self { settings.nowPlayingAsShotKelvin = nil }
+            return
+        }
+        whiteBalance = settings.whiteBalance(for: resumeKey(u))
+        if let wb = whiteBalance { e.setWhiteBalance(kelvin: wb.kelvin, tint: wb.tint) }
+        thumbnails?.rawWhiteBalance = whiteBalance
+        if settings.colorOwner === self { claimColorSliders() }
+    }
+
+    private func whiteBalanceSettingChanged() {
+        guard !loadingColor, settings.colorOwner === self, let e = engine, let shot = e.asShotWhiteBalance else { return }
+        let k = settings.wbKelvin, t = settings.wbTint
+        let asShot = abs(k - shot) < 1 && abs(t) < 0.005
+        let new: (kelvin: Double, tint: Double)? = asShot ? nil : (k, t)
+        if new?.kelvin == whiteBalance?.kelvin && new?.tint == whiteBalance?.tint { return }
+        whiteBalance = new
+        e.setWhiteBalance(kelvin: k, tint: t)
+        thumbnails?.rawWhiteBalance = new
+        if let u = currentURL { settings.setWhiteBalance(new, for: resumeKey(u)) }
     }
 
     private func colorSettingChanged() {
@@ -1326,6 +1361,7 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     func windowWillClose(_ notification: Notification) {
         settings.nowPlayingHDR = nil
         settings.nowPlayingLooks = []
+        settings.nowPlayingAsShotKelvin = nil
         if liveFullScreen != nil { NSApp.presentationOptions = []; liveFullScreen = nil }
         saveResumePosition()
         closeEngine()

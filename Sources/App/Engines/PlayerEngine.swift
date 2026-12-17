@@ -10,6 +10,7 @@ enum EngineKind: String, CaseIterable {
     case sampleBuffer = "C"    // libavformat demux -> AVSampleBufferDisplayLayer / AudioRenderer (VideoToolbox decode)
     case mpv = "D"             // libmpv (IINA's engine), hwdec=videotoolbox, OpenGL render API
     case braw = "R"            // Blackmagic RAW SDK (Metal) -> AVSampleBufferDisplayLayer / AudioRenderer
+    case mlv = "M"             // Magic Lantern raw: in-app LJ92 decode + Metal develop -> AVSampleBufferDisplayLayer
 
     /// Short name for the title bar tag.
     var tagName: String {
@@ -19,6 +20,7 @@ enum EngineKind: String, CaseIterable {
         case .sampleBuffer: "FFmpeg"
         case .mpv: "mpv"
         case .braw: "Blackmagic RAW"
+        case .mlv: "Magic Lantern"
         }
     }
 
@@ -29,6 +31,7 @@ enum EngineKind: String, CaseIterable {
         case .sampleBuffer: "FFdemux+AVSBDL"
         case .mpv: "libmpv"
         case .braw: "BRAW SDK+AVSBDL"
+        case .mlv: "MLV+Metal+AVSBDL"
         }
     }
 }
@@ -100,6 +103,11 @@ protocol PlayerEngine: AnyObject {
     /// The look in use (an id from `looks`).
     var look: String? { get }
     func setLook(_ id: String)
+    /// Raw video developed by the app (Magic Lantern): the white balance it was shot with, in kelvin.
+    /// nil = the white balance can't be changed.
+    var asShotWhiteBalance: Double? { get }
+    /// Frames shown from now on use this white balance (tint -1 green … +1 magenta).
+    func setWhiteBalance(kelvin: Double, tint: Double)
 }
 
 struct LookOption: Equatable, Identifiable {
@@ -127,6 +135,8 @@ extension PlayerEngine {
     var looks: [LookOption] { [] }
     var look: String? { nil }
     func setLook(_ id: String) {}
+    var asShotWhiteBalance: Double? { nil }
+    func setWhiteBalance(kelvin: Double, tint: Double) {}
     func scrub(to seconds: Double, forward: Bool) { seek(to: seconds, accurate: false) }
     var buffering: (progress: Double, bytesPerSecond: Double)? { nil }
     var audioTracks: [AudioTrackInfo] { [] }
@@ -205,6 +215,7 @@ struct ChapterInfo: Equatable {
 
 func makeEngine(for url: URL) -> PlayerEngine {
     if url.isFileURL && url.pathExtension.lowercased() == "braw" { return BRAWEngine() }
+    if url.isFileURL && url.pathExtension.lowercased() == "mlv" { return MLVEngine() }
     let native: Set<String> = ["mp4", "m4v", "mov", "qt", "3gp"]
     if url.isFileURL && native.contains(url.pathExtension.lowercased()) {
         // Unindexed fragmented MP4 (e.g. Twitch VOD downloads): AVFoundation scans every fragment before playing

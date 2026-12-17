@@ -24,6 +24,9 @@ targets:
     dependencies:
       - sdk: MediaToolbox.framework
       - sdk: Metal.framework
+      # Quick Look for WebM (macOS has no WebM reader): space-bar preview + Finder thumbnails, embedded in PlugIns.
+      - target: QuickLookPreview
+      - target: QuickLookThumbnail
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lwplayer.LightPlayer
@@ -92,6 +95,53 @@ targets:
         OTHER_LDFLAGS: -e _EXExtensionMain
         SWIFT_OBJC_BRIDGING_HEADER: Sources/MKVReader/MKVReader-Bridging-Header.h
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
+  # Quick Look extensions: sandboxed app extensions built from the app's own engine sources (Sources/App) plus their
+  # entry point, so previews and thumbnails decode exactly like the player does.
+  QuickLookPreview: &qlext
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Sources/QuickLookPreview
+      - path: Sources/App
+        excludes: [Info.plist, LightPlayer.entitlements, Assets.xcassets, Resources]
+    dependencies:
+      - sdk: Quartz.framework
+      - sdk: MediaToolbox.framework
+      - sdk: Metal.framework
+    settings:
+      base: &qlsettings
+        PRODUCT_BUNDLE_IDENTIFIER: com.lwplayer.LightPlayer.QuickLookPreview
+        PRODUCT_NAME: QuickLookPreview
+        INFOPLIST_FILE: Sources/QuickLookPreview/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/QuickLookPreview/QuickLookPreview.entitlements
+        ENABLE_APP_SANDBOX: YES
+        # Off like the app: Homebrew's FFmpeg dylibs aren't signed by our team (library validation would refuse them).
+        ENABLE_HARDENED_RUNTIME: NO
+        SKIP_INSTALL: YES
+        HEADER_SEARCH_PATHS: [/opt/homebrew/include, $(SRCROOT)/Sources/CLibs/BlackmagicRaw]
+        LIBRARY_SEARCH_PATHS: /opt/homebrew/lib
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/Sources/CLibs
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/App/BRAW/LightPlayer-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: YES
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        OTHER_LDFLAGS: -lavformat -lavcodec -lavutil
+  QuickLookThumbnail:
+    <<: *qlext
+    sources:
+      - path: Sources/QuickLookThumbnail
+      - path: Sources/App
+        excludes: [Info.plist, LightPlayer.entitlements, Assets.xcassets, Resources]
+    dependencies:
+      - sdk: QuickLookThumbnailing.framework
+      - sdk: MediaToolbox.framework
+      - sdk: Metal.framework
+    settings:
+      base:
+        <<: *qlsettings
+        PRODUCT_BUNDLE_IDENTIFIER: com.lwplayer.LightPlayer.QuickLookThumbnail
+        PRODUCT_NAME: QuickLookThumbnail
+        INFOPLIST_FILE: Sources/QuickLookThumbnail/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/QuickLookThumbnail/QuickLookThumbnail.entitlements
 schemes:
   LightPlayer:
     build:

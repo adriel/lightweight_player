@@ -86,6 +86,7 @@ struct SidebarView: View {
                     lookPicker
                 }
             }
+            if let shot = settings.nowPlayingAsShotKelvin { whiteBalanceSection(asShot: shot) }
             section("Colour") {
                 slider("Brightness", value: $settings.brightness, range: -0.5...0.5, neutral: 0, format: { String(format: "%+.2f", $0) })
                 slider("Contrast", value: $settings.contrast, range: 0.5...1.5, neutral: 1, format: { String(format: "%.2f", $0) })
@@ -95,6 +96,40 @@ struct SidebarView: View {
                     Spacer()
                     Button("Reset") { settings.resetColor() }.disabled(!settings.hasColorAdjustments).controlSize(.small)
                 }
+            }
+        }
+    }
+
+    // MARK: White balance (raw video developed by the app: Magic Lantern)
+
+    private static let wbPresets: [(String, Double)] = [
+        ("Daylight", 5200), ("Cloudy", 6000), ("Shade", 7000), ("Tungsten", 3200), ("Fluorescent", 4000), ("Flash", 5500),
+    ]
+
+    private func whiteBalanceSection(asShot: Double) -> some View {
+        let k = settings.wbKelvin, t = settings.wbTint
+        let isAsShot = abs(k - asShot) < 1 && abs(t) < 0.005
+        let preset = isAsShot ? "shot" : abs(t) < 0.005 ? Self.wbPresets.first { abs($0.1 - k) < 1 }?.0 ?? "custom" : "custom"
+        return section("White balance") {
+            Picker("White balance", selection: Binding(get: { preset }, set: { id in
+                if id == "shot" { settings.wbKelvin = asShot; settings.wbTint = 0 }
+                else if let p = Self.wbPresets.first(where: { $0.0 == id }) { settings.wbKelvin = p.1; settings.wbTint = 0 }
+            })) {
+                Text(verbatim: "As Shot (\(Int(asShot)) K)").tag("shot")
+                ForEach(Self.wbPresets, id: \.0) { p in Text(verbatim: "\(p.0) (\(Int(p.1)) K)").tag(p.0) }
+                if preset == "custom" { Text("Custom").tag("custom") }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            // Temperature moves evenly in mireds (perceptually even, like raw converters), 2000–13000 K.
+            slider("Temperature", value: Binding(get: { (500 - 1e6 / settings.wbKelvin) / 423 },
+                                                 set: { settings.wbKelvin = (1e6 / (500 - $0 * 423)).rounded() }),
+                   range: 0...1, neutral: (500 - 1e6 / asShot) / 423, format: { _ in "\(Int(settings.wbKelvin)) K" })
+            slider("Tint", value: $settings.wbTint, range: -1...1, neutral: 0, format: { String(format: "%+.0f", $0 * 100) })
+            HStack {
+                Text("Saved for this video only").font(.caption).foregroundStyle(.tertiary)
+                Spacer()
+                Button("As Shot") { settings.wbKelvin = asShot; settings.wbTint = 0 }.disabled(isAsShot).controlSize(.small)
             }
         }
     }
