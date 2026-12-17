@@ -103,6 +103,11 @@ protocol PlayerEngine: AnyObject {
     /// The look in use (an id from `looks`).
     var look: String? { get }
     func setLook(_ id: String)
+    /// Raw video developed by the app (Magic Lantern): the white balance it was shot with, in kelvin.
+    /// nil = the white balance can't be changed.
+    var asShotWhiteBalance: Double? { get }
+    /// Frames shown from now on use this white balance (tint -1 green … +1 magenta).
+    func setWhiteBalance(kelvin: Double, tint: Double)
 }
 
 struct LookOption: Equatable, Identifiable {
@@ -130,6 +135,8 @@ extension PlayerEngine {
     var looks: [LookOption] { [] }
     var look: String? { nil }
     func setLook(_ id: String) {}
+    var asShotWhiteBalance: Double? { nil }
+    func setWhiteBalance(kelvin: Double, tint: Double) {}
     func scrub(to seconds: Double, forward: Bool) { seek(to: seconds, accurate: false) }
     var buffering: (progress: Double, bytesPerSecond: Double)? { nil }
     var audioTracks: [AudioTrackInfo] { [] }

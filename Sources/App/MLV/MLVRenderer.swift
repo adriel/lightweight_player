@@ -233,7 +233,8 @@ enum MLVColor {
 
     /// White-balance multipliers (smallest 1) and the camera → linear Rec.709 matrix (rows sum to 1, so a
     /// white-balanced neutral stays neutral), dcraw-style.
-    static func matrices(colorMatrix cm: [Double], kelvin: Double) -> (wb: SIMD3<Float>, rows: [SIMD3<Float>]) {
+    /// `tint`: -1 (greener) … +1 (more magenta), like a raw converter's tint slider.
+    static func matrices(colorMatrix cm: [Double], kelvin: Double, tint: Double = 0) -> (wb: SIMD3<Float>, rows: [SIMD3<Float>]) {
         let xyzToRGB: [Double] = [0.412453, 0.357580, 0.180423, 0.212671, 0.715160, 0.072169, 0.019334, 0.119193, 0.950227]
         // camera ← sRGB(linear) = ColorMatrix (cam ← XYZ) · (XYZ ← sRGB)
         var camRGB = [Double](repeating: 0, count: 9)
@@ -249,6 +250,7 @@ enum MLVColor {
         var neutral = [Double](repeating: 0, count: 3)
         for i in 0..<3 { for k in 0..<3 { neutral[i] += cm[i * 3 + k] * XYZ[k] } }
         var mul = neutral.map { $0 > 1e-6 ? 1 / $0 : 1 }
+        mul[1] *= exp(-0.3 * min(1, max(-1, tint)))       // magenta = less green
         let mn = mul.min() ?? 1
         mul = mul.map { $0 / mn }
         let wb = SIMD3<Float>(Float(mul[0]), Float(mul[1]), Float(mul[2]))
@@ -277,9 +279,12 @@ enum MLVColor {
 final class MLVDeveloper {
     let clip: MLVClip
     let renderer: MLVRenderer
-    /// White balance in use (kelvin).
-    let kelvin: Double
-    private let base: MLVRenderer.Params
+    /// White balance the clip was shot with (kelvin; tint 0).
+    let asShotKelvin: Double
+    /// White balance in use.
+    var whiteBalance: (kelvin: Double, tint: Double) { lock.lock(); defer { lock.unlock() }; return wb }
+    private var wb: (kelvin: Double, tint: Double)
+    private var base: MLVRenderer.Params
     private let lock = NSLock()
     private var spare: [Workspace] = []
 
@@ -297,8 +302,9 @@ final class MLVDeveloper {
     init(clip: MLVClip) throws {
         self.clip = clip
         renderer = try MLVRenderer()
-        kelvin = MLVColor.kelvin(mode: clip.wbMode, kelvin: clip.wbKelvin)
-        let (wb, rows) = MLVColor.matrices(colorMatrix: clip.colorMatrix, kelvin: kelvin)
+        asShotKelvin = MLVColor.kelvin(mode: clip.wbMode, kelvin: clip.wbKelvin)
+        wb = (asShotKelvin, 0)
+        let (mul, rows) = MLVColor.matrices(colorMatrix: clip.colorMatrix, kelvin: asShotKelvin)
         // Position of red in the 2×2 pattern (cfa_pattern bytes: 0 = red, 1 = green, 2 = blue).
         let red = (0..<4).first { (clip.cfaPattern >> (8 * UInt32($0))) & 0xFF == 0 } ?? 0
         let g = Self.exposureGain
@@ -306,7 +312,16 @@ final class MLVDeveloper {
             dims: SIMD4(UInt32(clip.width), UInt32(clip.height), 0, 0),
             mode: SIMD4(0, UInt32(red & 1), UInt32(red >> 1), 0),
             levels: SIMD4(Float(clip.blackLevel), 1 / Float(clip.whiteLevel - clip.blackLevel), g, g),
-            wb: SIMD4(wb, 0), m0: SIMD4(rows[0], 0), m1: SIMD4(rows[1], 0), m2: SIMD4(rows[2], 0))
+            wb: SIMD4(mul, 0), m0: SIMD4(rows[0], 0), m1: SIMD4(rows[1], 0), m2: SIMD4(rows[2], 0))
+    }
+
+    /// Frames developed from now on use this white balance. Any thread.
+    func setWhiteBalance(kelvin: Double, tint: Double) {
+        let (mul, _) = MLVColor.matrices(colorMatrix: clip.colorMatrix, kelvin: kelvin, tint: tint)
+        lock.lock()
+        wb = (kelvin, tint)
+        base.wb = SIMD4(mul, 0)
+        lock.unlock()
     }
 
     func outputSize(half: Bool) -> CGSize {
@@ -320,7 +335,7 @@ final class MLVDeveloper {
         defer { lock.lock(); spare.append(ws); lock.unlock() }
         let ok = clip.decodeFrame(index, into: ws.bayer.contents().assumingMemoryBound(to: UInt16.self), scratch: &ws.scratch)
         guard ok else { return nil }
-        var p = base
+        lock.lock(); var p = base; lock.unlock()
         let (w, h) = MLVRenderer.outputSize(width: clip.width, height: clip.height, half: half)
         p.dims.z = UInt32(w); p.dims.w = UInt32(h)
         p.mode.x = half ? 1 : 0

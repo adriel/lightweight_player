@@ -1,11 +1,12 @@
 import AppKit
 import Quartz
 
-/// Quick Look preview (Finder's space bar, Get Info, Open/Save panels) for formats macOS can't open itself, e.g.
-/// WebM: plays the file with the app's engine C (libavformat demux → VideoToolbox / AVSampleBuffer renderers),
-/// so it costs the same as playing it in LightPlayer, with controls styled like Quick Look's own movie preview.
+/// Quick Look preview (Finder's space bar, Get Info, Open/Save panels) for formats macOS can't open itself: WebM
+/// plays with the app's engine C (libavformat demux → VideoToolbox / AVSampleBuffer renderers), Magic Lantern raw
+/// (.mlv) with the app's MLV engine (in-app decode + Metal develop), so it costs the same as playing it in
+/// LightPlayer, with controls styled like Quick Look's own movie preview.
 final class PreviewViewController: NSViewController, QLPreviewingController {
-    private var engine: SampleBufferEngine?
+    private var engine: PlayerEngine?
     private let controls = QuickLookControls(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
     private var uiTimer: Timer?
     private var hideWork: DispatchWorkItem?
@@ -30,7 +31,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     }
 
     func preparePreviewOfFile(at url: URL) async throws {
-        let e = SampleBufferEngine()
+        let e: PlayerEngine = url.pathExtension.lowercased() == "mlv" ? MLVEngine() : SampleBufferEngine()
         engine = e
         let video = e.view
         video.translatesAutoresizingMaskIntoConstraints = false
@@ -138,7 +139,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
     /// Frame-accurate seeks decode from the keyframe before the target to the target. With hardware decoding
     /// that is quick; in software (AV1 without an AV1 media engine, VP8…) it can take seconds at 4K, so those
     /// land on the nearest keyframe instead.
-    private var accurateSeeks: Bool { engine?.videoDecoding?.hardware ?? true }
+    private var accurateSeeks: Bool { engine is MLVEngine || (engine?.videoDecoding?.hardware ?? true) }   // MLV: every frame intra
 
     private func skip(_ seconds: Double) {
         guard let e = engine, e.duration > 0 else { return }

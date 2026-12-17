@@ -1,15 +1,18 @@
 import AppKit
 import QuickLookThumbnailing
 
-/// Finder icons / gallery / Quick Look thumbnails for formats macOS can't open itself, e.g. WebM: one keyframe
-/// decoded with the app's seek-bar thumbnail generator (libavformat demux + VideoToolbox, FFmpeg fallback).
+/// Finder icons / gallery / Quick Look thumbnails for formats macOS can't open itself (WebM, Magic Lantern raw):
+/// one frame decoded with the app's seek-bar thumbnail generator (libavformat demux + VideoToolbox, FFmpeg
+/// fallback; MLV: in-app decode + Metal develop).
 final class ThumbnailProvider: QLThumbnailProvider {
     override func provideThumbnail(for request: QLFileThumbnailRequest, _ handler: @escaping (QLThumbnailReply?, Error?) -> Void) {
         let url = request.fileURL
         let maxSize = request.maximumSize
         let maxPixels = max(64, Int((max(maxSize.width, maxSize.height) * request.scale).rounded(.up)))
         // A frame a little way in (the first is often black), like Finder's own movie thumbnails.
-        let duration = FFDemuxer.headerDuration(path: url.path) ?? 0
+        let duration = url.pathExtension.lowercased() == "mlv"
+            ? (try? MLVClip(path: url.path))?.duration ?? 0
+            : FFDemuxer.headerDuration(path: url.path) ?? 0
         let time = duration > 0 ? min(duration * 0.1, 10) : 0
 
         DispatchQueue.main.async {

@@ -82,6 +82,7 @@ final class MLVEngine: PlayerEngine {
     private var _mediaInfo = MediaInfo()
     var mediaInfo: MediaInfo { _mediaInfo }
     private(set) var videoDecoding: VideoDecodingInfo?
+    private(set) var asShotWhiteBalance: Double?
     private(set) var audioDecoding: (codec: String, decoder: String)?
     func appendWarning(_ message: String) { warnings.append(EngineWarning(message: message)) }
 
@@ -139,6 +140,7 @@ final class MLVEngine: PlayerEngine {
             DispatchQueue.main.async {
                 self._mediaInfo = info
                 self.videoDecoding = decoding
+                self.asShotWhiteBalance = d.asShotKelvin
                 self.audioDecoding = audioDec
                 if self.half { self.notices = ["MLV developed at \(Int(size.width))×\(Int(size.height)) (half size, enough for this screen)"] }
                 self.onEvent?(.ready)
@@ -178,7 +180,7 @@ final class MLVEngine: PlayerEngine {
             ("Bit depth", "\(c.bitsPerPixel)-bit Bayer, black \(c.blackLevel), white \(c.whiteLevel)"),
             ("Frame rate", InfoFormat.fps(c.frameRate) + " fps"),
             ("Frames", "\(c.frameCount)"),
-            ("White balance", "\(Int(d.kelvin)) K" + (Self.wbModeName(c.wbMode).map { " (\($0))" } ?? "")),
+            ("White balance", Self.wbRow(d)),
             ("Look", "Camera matrix → Rec.709, highlight roll-off · 8-bit 4:2:0"),
         ]
         if let s = c.sensorSize { m.video.append(("Sensor", "\(s.0) × \(s.1)" + (c.binning.map { " · \($0.x)×\($0.y) line skipping/binning" } ?? ""))) }
@@ -203,6 +205,28 @@ final class MLVEngine: PlayerEngine {
         if let r = c.recorded { meta.append(("Recorded", DateFormatter.localizedString(from: r, dateStyle: .medium, timeStyle: .medium))) }
         m.metadata = meta
         return m
+    }
+
+    private static func wbRow(_ d: MLVDeveloper) -> String {
+        let wb = d.whiteBalance
+        let shot = "\(Int(d.asShotKelvin)) K" + (wbModeName(d.clip.wbMode).map { ", \($0)" } ?? "")
+        if abs(wb.kelvin - d.asShotKelvin) < 1 && abs(wb.tint) < 0.005 { return "\(shot) (as shot)" }
+        return "\(Int(wb.kelvin)) K" + (abs(wb.tint) >= 0.005 ? String(format: ", tint %+.0f", wb.tint * 100) : "") + " (shot at \(shot))"
+    }
+
+    /// Frames developed from now on use the new white balance; paused, the frame on screen is developed again.
+    func setWhiteBalance(kelvin: Double, tint: Double) {
+        queue.async { [self] in
+            guard let dev else { return }
+            let old = dev.whiteBalance
+            guard abs(old.kelvin - kelvin) > 0.5 || abs(old.tint - tint) > 0.001 else { return }
+            dev.setWhiteBalance(kelvin: kelvin, tint: tint)
+            let row = Self.wbRow(dev)
+            DispatchQueue.main.async {
+                if let i = self._mediaInfo.video.firstIndex(where: { $0.label == "White balance" }) { self._mediaInfo.video[i].value = row }
+            }
+            if synchronizer.rate == 0 && firstFrameSignaled { restart(at: currentTime, playing: wantsPlay) }
+        }
     }
 
     private static func wbModeName(_ mode: Int) -> String? {

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleDisplayName</key><string>LightPlayer WebM Thumbnails</string>
+  <key>CFBundleDisplayName</key><string>LightPlayer Thumbnails</string>
   <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -16,8 +16,8 @@
   <dict>
     <key>NSExtensionAttributes</key>
     <dict>
-      <!-- Only types macOS can't preview itself (AVFoundation has no WebM reader). -->
-      <key>QLSupportedContentTypes</key><array><string>org.webmproject.webm</string></array>
+      <!-- Only types macOS can't preview itself (AVFoundation has no WebM or Magic Lantern raw reader). -->
+      <key>QLSupportedContentTypes</key><array><string>org.webmproject.webm</string><string>com.lwplayer.magiclantern-mlv</string></array>
       <key>QLThumbnailMinimumDimension</key><integer>0</integer>
     </dict>
     <key>NSExtensionPointIdentifier</key><string>com.apple.quicklook.thumbnail</string>

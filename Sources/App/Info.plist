@@ -138,7 +138,9 @@
       <key>UTTypeIdentifier</key><string>com.lwplayer.magiclantern-mlv</string>
       <key>UTTypeDescription</key><string>Magic Lantern Video</string>
       <key>UTTypeIconFile</key><string>doc-mlv</string>
-      <key>UTTypeConformsTo</key><array><string>public.movie</string></array>
+      <!-- Not public.movie: nothing of Apple's can read MLV, and as a movie Quick Look hands it to Apple's
+           audiovisual thumbnailer (which fails) instead of ours. -->
+      <key>UTTypeConformsTo</key><array><string>public.data</string><string>public.content</string></array>
       <key>UTTypeTagSpecification</key><dict>
         <key>public.filename-extension</key><array><string>mlv</string><string>MLV</string></array>
       </dict>

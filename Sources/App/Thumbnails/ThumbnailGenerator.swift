@@ -85,6 +85,19 @@ final class ThumbnailGenerator {
     private var _brawLook = "lut"
     private var folderLook = "lut"
 
+    /// MLV only: white balance thumbnails are developed with (nil = as shot). Main thread; next request.
+    var rawWhiteBalance: (kelvin: Double, tint: Double)? {
+        get { lock.lock(); defer { lock.unlock() }; return _rawWB }
+        set { lock.lock(); _rawWB = newValue; lastKey = nil; lock.unlock() }
+    }
+    private var _rawWB: (kelvin: Double, tint: Double)?
+    private var folderWB = ""
+    /// Cache-folder variant for the white balance ("" = as shot).
+    private var wbVariant: String {
+        guard isMLV, let wb = rawWhiteBalance else { return "" }
+        return "wb\(Int(wb.kelvin.rounded()))t\(Int((wb.tint * 100).rounded()))"
+    }
+
     /// The next delivery is sent even if it's the same keyframe as the last one (the preview was hidden).
     func forgetLastDelivered() { lock.lock(); lastKey = nil; lock.unlock() }
 
@@ -149,6 +162,7 @@ final class ThumbnailGenerator {
 
     private func thumbnail(at time: Double, maxPixels: Int) -> (CGImage, Int)? {
         if isBRAW && brawLook != folderLook { lock.lock(); folder = nil; lock.unlock() }
+        if isMLV && wbVariant != folderWB { lock.lock(); folder = nil; lock.unlock() }
         if folderPixels != maxPixels || folder == nil { setFolder(maxPixels) }
         if isBRAW { return brawThumbnail(at: time, maxPixels: maxPixels) }
         if isMLV { return mlvThumbnail(at: time, maxPixels: maxPixels) }
@@ -222,6 +236,8 @@ final class ThumbnailGenerator {
             if mlv == nil { openFailed = true; return nil }
         }
         guard let d = mlv, d.clip.frameRate > 0 else { return nil }
+        let wb = rawWhiteBalance ?? (d.asShotKelvin, 0)
+        d.setWhiteBalance(kelvin: wb.kelvin, tint: wb.tint)
         let c = d.clip
         // Snap to a 10th of a second's worth of frames so nearby hover positions share a thumbnail.
         let step = max(1, Int((c.frameRate / 10).rounded()))
@@ -401,7 +417,8 @@ final class ThumbnailGenerator {
 
     private func setFolder(_ maxPixels: Int) {
         folderLook = brawLook
-        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels, variant: isBRAW && folderLook != "lut" ? folderLook : "")
+        folderWB = wbVariant
+        let f = ThumbnailCache.folder(for: url, pixelWidth: maxPixels, variant: isBRAW && folderLook != "lut" ? folderLook : folderWB)
         lock.lock(); folder = f; lock.unlock()
         folderPixels = maxPixels
         recent = []
