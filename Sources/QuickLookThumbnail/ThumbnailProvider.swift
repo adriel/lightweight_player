@@ -32,7 +32,9 @@ final class ThumbnailProvider: QLThumbnailProvider {
                 let size = CGSize(width: (w * k).rounded(), height: (h * k).rounded())
                 let reply = QLThumbnailReply(contextSize: size) { ctx in
                     ctx.interpolationQuality = .high
-                    ctx.draw(image, in: CGRect(origin: .zero, size: size))
+                    // The whole drawable area, in whatever units the context uses: Quick Look may hand over a
+                    // context in pixels (scale × the point size) rather than pre-scaled to points.
+                    ctx.draw(image, in: ctx.boundingBoxOfClipPath)
                     return true
                 }
                 handler(reply, nil)
