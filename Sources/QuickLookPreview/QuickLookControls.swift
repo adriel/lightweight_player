@@ -54,14 +54,18 @@ final class QuickLookControls: NSView {
         let barHeight: CGFloat = 30, volHeight: CGFloat = 28
         bottom.cornerRadius = barHeight / 2
         top.cornerRadius = volHeight / 2
+        // Below the window's own size (500): at .defaultHigh these widened a portrait preview's window to
+        // 360 / 0.56 = 643 pt behind Quick Look's narrower panel, so the picture was drawn off-centre and cut off.
+        // The 360 pt minimum outranks the 56 % preference, so a narrow (portrait) panel keeps room for the timeline.
+        let soft = NSLayoutConstraint.Priority.dragThatCannotResizeWindow
         let preferredWidth = bottom.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.56)
-        preferredWidth.priority = .defaultHigh
+        preferredWidth.priority = soft - 10
         NSLayoutConstraint.activate([
             bottom.centerXAnchor.constraint(equalTo: centerXAnchor),
             bottom.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
             bottom.heightAnchor.constraint(equalToConstant: barHeight),
             preferredWidth,
-            bottom.widthAnchor.constraint(greaterThanOrEqualToConstant: min(360, frame.width)).withPriority(.defaultHigh),
+            bottom.widthAnchor.constraint(greaterThanOrEqualToConstant: min(360, frame.width)).withPriority(soft),
             bottom.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -16),
 
             back.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 14),

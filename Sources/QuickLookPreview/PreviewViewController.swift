@@ -80,7 +80,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         guard let e = engine, !stopped else { return }
         let size = e.naturalSize
         (e.view as? LayerHostView)?.videoSize = size
-        if size.width > 0, size.height > 0 { preferredContentSize = size }   // Quick Look fits it to the screen
+        if size.width > 0, size.height > 0 { preferredContentSize = Self.panelSize(for: size) }
         e.volume = Float(volume)
         e.play()
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -88,6 +88,17 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
         }
         updateControls()
         showControls()
+    }
+
+    /// Quick Look caps the panel's width and height separately, not in proportion: a 1600×900 clip asked for at
+    /// full size came out about 990×590 pt and a 1080×1920 portrait clip about 1000×725, both with black bars.
+    /// Asking for a size already scaled to fit below those caps keeps the panel at the video's shape.
+    private static func panelSize(for video: CGSize) -> CGSize {
+        let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1440, height: 900)
+        let maxW = screen.width * 0.65
+        let maxH = (screen.height - 60) * 0.8   // room for the panel's title bar
+        let scale = min(1, maxW / video.width, maxH / video.height)
+        return CGSize(width: (video.width * scale).rounded(), height: (video.height * scale).rounded())
     }
 
     private func updateControls() {
