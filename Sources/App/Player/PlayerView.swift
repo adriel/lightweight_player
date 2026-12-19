@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
     func playerViewMouseExited()
     func playerViewMagnify(_ factor: CGFloat, ended: Bool)
     func playerViewCloseSidebar()
+    func playerViewScrollVolume(_ delta: Double, lines: Bool)
 }
 
 /// Root content view: video (engine view), subtitle overlay, placeholder text and the floating control bar.
@@ -436,9 +437,31 @@ final class PlayerView: NSView {
     }
 
     override func scrollWheel(with e: NSEvent) {
-        guard let host = zoomHost, host.zoom > 1, !isOverSidebar(e) else { super.scrollWheel(with: e); return }
-        let k: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 12          // mouse wheel: lines, not points
-        host.panBy(dx: e.scrollingDeltaX * k, dy: -e.scrollingDeltaY * k)
+        guard !isOverSidebar(e) else { super.scrollWheel(with: e); return }
+        if let host = zoomHost, host.zoom > 1 {
+            let k: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 12          // mouse wheel: lines, not points
+            host.panBy(dx: e.scrollingDeltaX * k, dy: -e.scrollingDeltaY * k)
+            return
+        }
+        scrollVolume(e)
+    }
+
+    /// IINA-style: vertical scroll over the video changes the volume. The gesture's axis is fixed when it starts,
+    /// so a sideways swipe never nudges it; momentum after the fingers lift is ignored.
+    private var scrollAxisVertical: Bool?
+    private func scrollVolume(_ e: NSEvent) {
+        if e.phase == .began || e.phase == .mayBegin { scrollAxisVertical = nil }
+        guard e.momentumPhase.isEmpty else { return }
+        let dx = e.scrollingDeltaX, dy = e.scrollingDeltaY
+        if e.hasPreciseScrollingDeltas {
+            if scrollAxisVertical == nil, dx != 0 || dy != 0 { scrollAxisVertical = abs(dy) > abs(dx) }
+            if e.phase == .ended || e.phase == .cancelled { scrollAxisVertical = nil }
+            guard scrollAxisVertical == true else { return }
+        } else if abs(dx) > abs(dy) { return }
+        // Physical direction: fingers / wheel up = louder, whatever the natural-scrolling setting.
+        let up = Double(e.isDirectionInvertedFromDevice ? -dy : dy)
+        guard up != 0 else { return }
+        delegate?.playerViewScrollVolume(e.hasPreciseScrollingDeltas ? up * 0.002 : up, lines: !e.hasPreciseScrollingDeltas)
     }
 
     /// Zoom in/out by a step around the centre (menu, keyboard); nil resets to fit.

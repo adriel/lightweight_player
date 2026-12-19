@@ -539,6 +539,12 @@ final class PlayerWindowController: NSWindowController, NSWindowDelegate, Player
     }
 
     /// ⌥ + trackpad pinch: scale the window around its centre, keeping the video's aspect and staying on screen.
+    /// Scroll over the video: precise deltas arrive as a volume fraction, wheel deltas as lines (one volume step each).
+    func playerViewScrollVolume(_ delta: Double, lines: Bool) {
+        guard engine != nil else { return }
+        changeVolume(lines ? delta * settings.volumeStep / 100 : delta)
+    }
+
     func playerViewMagnify(_ factor: CGFloat, ended: Bool) {
         guard let window, !isFullScreen, engine != nil, let screen = window.screen ?? NSScreen.main else { return }
         undockSidebar(animated: false)
